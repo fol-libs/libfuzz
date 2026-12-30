@@ -1,7 +1,4 @@
+// Pure-FOL fuzzy matching, Smith-Waterman scoring, query parsing, and ranking library.
+
 use std: pkg = {"std"};
-
-con[exp] VERSION: str = "0.1.0";
-
-fun[exp] greeting(target: str): str = {
-    return "hello, " + target;
-};
+use libunic: pkg = {"libunic"};

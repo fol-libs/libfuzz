@@ -1,0 +1,288 @@
+// Canonical libfuzz types, scoring constants, config constructors, and formal proofs.
+
+con[exp] VERSION: str = "0.1.0";
+
+// Smith-Waterman scoring weights.
+con[exp] SCORE_MATCH: int = 16;
+con[exp] PENALTY_GAP_START: int = 3;
+con[exp] PENALTY_GAP_EXTENSION: int = 1;
+con[exp] BONUS_BOUNDARY: int = 8;
+con[exp] BONUS_NON_WORD: int = 8;
+con[exp] BONUS_CAMEL: int = 7;
+con[exp] BONUS_CONSECUTIVE: int = 4;
+con[exp] BONUS_FIRST_CHAR_MULTIPLIER: int = 2;
+con[exp] BONUS_BOUNDARY_WHITE: int = 10;
+con[exp] BONUS_BOUNDARY_DELIMITER: int = 9;
+con[exp] BONUS_PATH_DELIMITER: int = 10;
+con[exp] BONUS_PATH_FILENAME: int = 6;
+con[exp] BONUS_PREFIX_MAX: int = 4;
+
+// Sentinel and default safety limits.
+con[exp] SCORE_NEG_INF: int = -1073741824;
+con[exp] DEFAULT_MAX_HAYSTACK_LEN: int = 4096;
+con[exp] DEFAULT_MAX_NEEDLE_LEN: int = 256;
+con[exp] DEFAULT_MAX_DP_CELLS: int = 65536;
+con[exp] DEFAULT_LEFTOVER_CAP: int = 40;
+
+typ[exp] CaseMode: ent = {
+    con Smart;
+    con Ignore;
+    con Respect;
+};
+
+typ[exp] MatchPreset: ent = {
+    con Off;
+    con Tight;
+    con Smart;
+    con Loose;
+};
+
+typ[exp] MatchScheme: ent = {
+    con Default;
+    con Path;
+    con History;
+};
+
+typ[exp] Quality: ent = {
+    con Exact;
+    con Prefix;
+    con Acronym;
+    con WordPrefix;
+    con Substring;
+    con Scattered;
+};
+
+typ[exp] EscalationTier: ent = {
+    con None;
+    con Exact;
+    con CaseFold;
+    con Piece;
+    con Fuzzy;
+};
+
+typ[exp] AtomKind: ent = {
+    con Fuzzy;
+    con Substring;
+    con Prefix;
+    con Suffix;
+    con Exact;
+};
+
+typ[exp] Atom: rec = {
+    raw: str,
+    kind: AtomKind,
+    negated: bol,
+    ignore_case: bol,
+    is_ascii: bol,
+    has_non_ascii: bol,
+    norm_cps: vec[u32],
+};
+
+typ[exp] OrClause: rec = {
+    atoms: vec[Atom],
+};
+
+typ[exp] Query: rec = {
+    raw: str,
+    clauses: vec[OrClause],
+    has_positive: bol,
+    total_needle_len: int,
+    empty: bol,
+};
+
+typ[exp] MatchSpan: rec = {
+    byte_start: int,
+    byte_end: int,
+    char_start: int,
+    char_end: int,
+};
+
+typ[exp] HighlightSegment: rec = {
+    text: str,
+    matched: bol,
+    byte_start: int,
+    byte_end: int,
+};
+
+typ[exp] MatchResult: rec = {
+    score: int,
+    quality: Quality,
+    char_indices: vec[int],
+    byte_spans: vec[MatchSpan],
+};
+
+typ[exp] RankedItem: rec = {
+    index: int,
+    score: int,
+    quality: Quality,
+    bonus_score: int,
+    total_score: int,
+    spans: vec[MatchSpan],
+};
+
+typ[exp] RankOrder: ent = {
+    con ScoreFirst;
+    con QualityFirst;
+};
+
+typ[exp] FuzzConfig: rec = {
+    case_mode: CaseMode,
+    scheme: MatchScheme,
+    normalize_diacritics: bol,
+    prefer_prefix: bol,
+    leftover_penalty_cap: int,
+    rank_order: RankOrder,
+    max_haystack_len: int,
+    max_needle_len: int,
+    max_dp_cells: int,
+};
+
+typ[exp] EscalationResult: rec = {
+    tier: EscalationTier,
+    items: vec[RankedItem],
+};
+
+// Default matcher configuration for general text.
+fun[exp] config_default(): FuzzConfig = {
+    return {
+        case_mode = CaseMode::Smart,
+        scheme = MatchScheme::Default,
+        normalize_diacritics = true,
+        prefer_prefix = false,
+        leftover_penalty_cap = DEFAULT_LEFTOVER_CAP,
+        rank_order = RankOrder::ScoreFirst,
+        max_haystack_len = DEFAULT_MAX_HAYSTACK_LEN,
+        max_needle_len = DEFAULT_MAX_NEEDLE_LEN,
+        max_dp_cells = DEFAULT_MAX_DP_CELLS,
+    };
+};
+
+// Matcher configuration tuned for filesystem paths.
+fun[exp] config_path(): FuzzConfig = {
+    return {
+        case_mode = CaseMode::Smart,
+        scheme = MatchScheme::Path,
+        normalize_diacritics = true,
+        prefer_prefix = false,
+        leftover_penalty_cap = DEFAULT_LEFTOVER_CAP,
+        rank_order = RankOrder::ScoreFirst,
+        max_haystack_len = DEFAULT_MAX_HAYSTACK_LEN,
+        max_needle_len = DEFAULT_MAX_NEEDLE_LEN,
+        max_dp_cells = DEFAULT_MAX_DP_CELLS,
+    };
+};
+
+// Matcher configuration tuned for shell history and command completion.
+fun[exp] config_history(): FuzzConfig = {
+    return {
+        case_mode = CaseMode::Smart,
+        scheme = MatchScheme::History,
+        normalize_diacritics = true,
+        prefer_prefix = true,
+        leftover_penalty_cap = DEFAULT_LEFTOVER_CAP,
+        rank_order = RankOrder::QualityFirst,
+        max_haystack_len = DEFAULT_MAX_HAYSTACK_LEN,
+        max_needle_len = DEFAULT_MAX_NEEDLE_LEN,
+        max_dp_cells = DEFAULT_MAX_DP_CELLS,
+    };
+};
+
+// Derive a matcher configuration from a completion preset.
+fun[exp] config_for_preset(preset: MatchPreset): FuzzConfig = {
+    var[mut] mode: CaseMode = CaseMode::Smart;
+    when (preset) {
+        is(MatchPreset::Loose) { mode = CaseMode::Ignore; }
+        * { mode = CaseMode::Smart; }
+    };
+    return {
+        case_mode = mode,
+        scheme = MatchScheme::Default,
+        normalize_diacritics = true,
+        prefer_prefix = false,
+        leftover_penalty_cap = DEFAULT_LEFTOVER_CAP,
+        rank_order = RankOrder::ScoreFirst,
+        max_haystack_len = DEFAULT_MAX_HAYSTACK_LEN,
+        max_needle_len = DEFAULT_MAX_NEEDLE_LEN,
+        max_dp_cells = DEFAULT_MAX_DP_CELLS,
+    };
+};
+
+// Map Quality tier to an integer rank where lower is better.
+fun[exp] quality_rank(q: Quality): int = {
+    when (q) {
+        is(Quality::Exact) { return 0; }
+        is(Quality::Prefix) { return 1; }
+        is(Quality::Acronym) { return 2; }
+        is(Quality::WordPrefix) { return 3; }
+        is(Quality::Substring) { return 4; }
+        is(Quality::Scattered) { return 5; }
+    };
+};
+
+// Clamp a transition bonus into [0, BONUS_BOUNDARY_WHITE].
+fun[exp] clamp_bonus(b: int): int = {
+    if (b < 0) { return 0; };
+    if (b > BONUS_BOUNDARY_WHITE) { return BONUS_BOUNDARY_WHITE; };
+    return b;
+};
+
+// Capped leftover-tail tie-breaker penalty.
+fun[exp] leftover_penalty(hay_len: int, needle_len: int, cap: int): int = {
+    if (cap <= 0 or hay_len <= needle_len) { return 0; };
+    var[mut] diff: int = hay_len - needle_len;
+    if (diff > cap) { diff = cap; };
+    return diff / 4;
+};
+
+// Check ordering of core Smith-Waterman scoring constants.
+fun scoring_weights_ordered(): bol = {
+    return 0 < PENALTY_GAP_EXTENSION
+    and PENALTY_GAP_EXTENSION <= PENALTY_GAP_START
+    and PENALTY_GAP_START < BONUS_CONSECUTIVE
+    and BONUS_CONSECUTIVE < BONUS_BOUNDARY
+    and BONUS_BOUNDARY < SCORE_MATCH;
+};
+
+// Compute the score of a single-character match with boundary bonus b.
+fun[exp] single_match_score(b: int): int = {
+    return SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER;
+};
+
+thm[exp] bonus_within_bounds(b: int):
+0 <= clamp_bonus(b) and clamp_bonus(b) <= 10 = prf {
+    unf clamp_bonus;
+    lia;
+};
+
+thm[exp] scoring_constants_ordered:
+scoring_weights_ordered() == true = prf {
+    evl;
+};
+
+thm[exp] leftover_penalty_bounded(hay_len: int, needle_len: int, cap: int):
+0 <= hay_len and 0 <= needle_len and 0 <= cap
+-> 0 <= leftover_penalty(hay_len, needle_len, cap)
+and leftover_penalty(hay_len, needle_len, cap) <= cap / 4 = prf {
+    unf leftover_penalty;
+    lia;
+};
+
+thm[exp] valid_span_strictly_ordered(s: int, e: int, n: int):
+0 <= s and s < e and e <= n -> e - s >= 1 and s < n = prf {
+    lia;
+};
+
+thm[exp] quality_ranks_strictly_ordered:
+quality_rank(Quality::Exact) < quality_rank(Quality::Prefix)
+and quality_rank(Quality::Prefix) < quality_rank(Quality::Acronym)
+and quality_rank(Quality::Acronym) < quality_rank(Quality::WordPrefix)
+and quality_rank(Quality::WordPrefix) < quality_rank(Quality::Substring)
+and quality_rank(Quality::Substring) < quality_rank(Quality::Scattered) = prf {
+    evl;
+};
+
+thm[exp] single_match_positive(b: int):
+0 <= b and b <= 10 -> single_match_score(b) > 0 = prf {
+    unf single_match_score;
+    lia;
+};

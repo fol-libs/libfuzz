@@ -1,0 +1,174 @@
+// Character classification, transition bonus matrix, and case/diacritic normalization.
+
+con[exp] CC_WHITE: u8 = 0;
+con[exp] CC_NON_WORD: u8 = 1;
+con[exp] CC_DELIM: u8 = 2;
+con[exp] CC_PATH_SEP: u8 = 3;
+con[exp] CC_LOWER: u8 = 4;
+con[exp] CC_UPPER: u8 = 5;
+con[exp] CC_DIGIT: u8 = 6;
+
+// 256-entry ASCII character class lookup table ('0' + class_id per byte).
+con ASCII_CLASS_LUT: str = "1111111110000011111111111111111101111111111121136666666666221111155555555555555555555555555131111444444444444444444444444441211111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111";
+
+// Classify an ASCII byte using the static lookup table.
+fun[exp] classify_ascii(b: u8): u8 = {
+    var idx: int = .widen(b);
+    return libunic::scalar::to_u8(.str_byte(ASCII_CLASS_LUT, idx) - 48);
+};
+
+// Classify a non-ASCII Unicode scalar via libunic properties.
+fun classify_unicode(cp: u32): u8 = {
+    if (libunic::props::is_white_space(cp)) { return CC_WHITE; };
+    if (libunic::props::is_uppercase(cp) or libunic::props::is_titlecase(cp)) { return CC_UPPER; };
+    if (libunic::props::is_lowercase(cp)) { return CC_LOWER; };
+    if (libunic::props::is_number(cp)) { return CC_DIGIT; };
+    if (libunic::props::is_letter(cp)) { return CC_LOWER; };
+    return CC_NON_WORD;
+};
+
+// Classify any Unicode scalar with an O(1) ASCII fast path.
+fun[exp] classify_cp(cp: u32): u8 = {
+    if (cp < 128) {
+        return libunic::scalar::to_u8(.str_byte(ASCII_CLASS_LUT, libunic::scalar::from_u32(cp)) - 48);
+    };
+    return classify_unicode(cp);
+};
+
+// Compute structural boundary bonus for transition prev -> cur under scheme.
+fun[exp] bonus_for(prev: u8, cur: u8, scheme: MatchScheme): int = {
+    if (cur == CC_WHITE) { return 0; };
+    if (cur >= CC_LOWER) {
+        if (prev == CC_WHITE) {
+            when (scheme) {
+                is(MatchScheme::Path) { return BONUS_BOUNDARY; }
+                * { return BONUS_BOUNDARY_WHITE; }
+            };
+        };
+        if (prev == CC_PATH_SEP) {
+            when (scheme) {
+                is(MatchScheme::Path) { return BONUS_PATH_DELIMITER; }
+                is(MatchScheme::Default) { return BONUS_BOUNDARY_DELIMITER; }
+                is(MatchScheme::History) { return BONUS_BOUNDARY; }
+            };
+        };
+        if (prev == CC_DELIM) {
+            when (scheme) {
+                is(MatchScheme::Default) { return BONUS_BOUNDARY_DELIMITER; }
+                * { return BONUS_BOUNDARY; }
+            };
+        };
+        if (prev == CC_NON_WORD) {
+            return BONUS_BOUNDARY;
+        };
+        if (prev == CC_LOWER and cur == CC_UPPER) {
+            return BONUS_CAMEL;
+        };
+        if (prev != CC_DIGIT and cur == CC_DIGIT) {
+            return BONUS_CAMEL;
+        };
+        return 0;
+    };
+    if (prev == CC_WHITE) {
+        return BONUS_NON_WORD;
+    };
+    return 0;
+};
+
+// Report whether text contains any ASCII or Unicode uppercase/titlecase scalar.
+fun[exp] has_uppercase_str(text: str): bol = {
+    var raw: vec[u8] = .str_bytes(text);
+    var n: int = .len(raw);
+    var[mut] pos: int = 0;
+    while (pos < n) {
+        var b: int = .widen(raw[pos]);
+        if (b < 128) {
+            if (b >= 65 and b <= 90) { return true; };
+            pos = pos + 1;
+        } else {
+            var step: libunic::utf8::Utf8Step = libunic::utf8::decode_at([bor]raw, pos);
+            if (libunic::props::is_uppercase(step.cp) or libunic::props::is_titlecase(step.cp)) {
+                return true;
+            };
+            if (step.len <= 0) { pos = pos + 1; } else { pos = pos + step.len; };
+        };
+    };
+    return false;
+};
+
+// Report whether all bytes in text are strictly 7-bit ASCII.
+fun[exp] is_ascii_str(text: str): bol = {
+    var raw: vec[u8] = .str_bytes(text);
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var b: int = .widen(raw[i]);
+        if (b >= 128) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+// Resolve effective case-insensitivity for needle under CaseMode.
+fun[exp] resolve_ignore_case(needle: str, mode: CaseMode): bol = {
+    when (mode) {
+        is(CaseMode::Ignore) { return true; }
+        is(CaseMode::Respect) { return false; }
+        is(CaseMode::Smart) { return not has_uppercase_str(needle); }
+    };
+};
+
+// Case-fold an ASCII scalar when ignore_case is true.
+fun[exp] fold_cp_ascii(cp: u32, ignore_case: bol): u32 = {
+    if (ignore_case and cp >= 65 and cp <= 90) {
+        return cp + 32;
+    };
+    return cp;
+};
+
+// Case-fold any Unicode scalar using simple case folding.
+fun[exp] fold_cp_unicode(cp: u32, ignore_case: bol): u32 = {
+    if (not ignore_case) { return cp; };
+    if (cp < 128) { return fold_cp_ascii(cp, true); };
+    return libunic::casing::fold_simple(cp);
+};
+
+// Normalize a scalar into a reusable decomposition buffer with optional diacritic stripping and case folding.
+pro[exp] normalize_cp_into(
+    decomp_buf[mut, bor]: vec[u32],
+    cp: u32,
+    ignore_case: bol,
+    strip_diac: bol,
+): u32 = {
+    if (cp < 128) {
+        return fold_cp_ascii(cp, ignore_case);
+    };
+    var[mut] base: u32 = cp;
+    if (strip_diac) {
+        decomp_buf.clear();
+        libunic::norm::canonical_decompose_cp(decomp_buf, cp);
+        var dlen: int = .len(decomp_buf);
+        if (dlen == 1) {
+            base = decomp_buf[0];
+        } else if (dlen > 1) {
+            var[mut] has_mark: bol = false;
+            var[mut] first_non_mark: u32 = cp;
+            var[mut] found_non_mark: bol = false;
+            var[mut] i: int = 0;
+            while (i < dlen) {
+                var c: u32 = decomp_buf[i];
+                if (libunic::props::is_mark_nonspacing_or_enclosing(c)) {
+                    has_mark = true;
+                } else if (not found_non_mark) {
+                    first_non_mark = c;
+                    found_non_mark = true;
+                };
+                i = i + 1;
+            };
+            if (has_mark and found_non_mark) {
+                base = first_non_mark;
+            };
+        };
+    };
+    return fold_cp_unicode(base, ignore_case);
+};

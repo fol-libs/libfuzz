@@ -1,0 +1,250 @@
+// Tests for M1: types, scoring constants, config constructors, classification, bonus matrix, and normalization.
+
+pro[] run_classify_tests(): int = {
+    var[mut] bad: int = 0;
+
+    // Version and core config constructors.
+    bad = bad + expect_true("version is 0.1.0", libfuzz::VERSION == "0.1.0");
+    var cfg_def: libfuzz::FuzzConfig = libfuzz::config_default();
+    bad = bad + expect_true(
+        "config_default limits and flags",
+        cfg_def.normalize_diacritics
+        and not cfg_def.prefer_prefix
+        and cfg_def.leftover_penalty_cap == 40
+        and cfg_def.max_haystack_len == 4096
+        and cfg_def.max_needle_len == 256
+        and cfg_def.max_dp_cells == 65536
+    );
+    var cfg_p: libfuzz::FuzzConfig = libfuzz::config_path();
+    var[mut] is_path_scheme: bol = false;
+    when (cfg_p.scheme) {
+        is(libfuzz::MatchScheme::Path) { is_path_scheme = true; }
+        * {}
+    };
+    bad = bad + expect_true("config_path uses Path scheme", is_path_scheme and not cfg_p.prefer_prefix);
+
+    var cfg_h: libfuzz::FuzzConfig = libfuzz::config_history();
+    var[mut] is_hist_scheme: bol = false;
+    when (cfg_h.scheme) {
+        is(libfuzz::MatchScheme::History) { is_hist_scheme = true; }
+        * {}
+    };
+    var[mut] is_qfirst: bol = false;
+    when (cfg_h.rank_order) {
+        is(libfuzz::RankOrder::QualityFirst) { is_qfirst = true; }
+        * {}
+    };
+    bad = bad + expect_true(
+        "config_history uses History scheme, prefer_prefix, QualityFirst",
+        is_hist_scheme and cfg_h.prefer_prefix and is_qfirst
+    );
+
+    var cfg_loose: libfuzz::FuzzConfig = libfuzz::config_for_preset(libfuzz::MatchPreset::Loose);
+    var[mut] loose_ignore: bol = false;
+    when (cfg_loose.case_mode) {
+        is(libfuzz::CaseMode::Ignore) { loose_ignore = true; }
+        * {}
+    };
+    var cfg_smart: libfuzz::FuzzConfig = libfuzz::config_for_preset(libfuzz::MatchPreset::Smart);
+    var[mut] smart_mode: bol = false;
+    when (cfg_smart.case_mode) {
+        is(libfuzz::CaseMode::Smart) { smart_mode = true; }
+        * {}
+    };
+    bad = bad + expect_true("config_for_preset maps Loose->Ignore and Smart->Smart", loose_ignore and smart_mode);
+
+    // Quality rank ordering and leftover penalty.
+    bad = bad + expect_true(
+        "quality_rank exact values 0..5",
+        libfuzz::quality_rank(libfuzz::Quality::Exact) == 0
+        and libfuzz::quality_rank(libfuzz::Quality::Prefix) == 1
+        and libfuzz::quality_rank(libfuzz::Quality::Acronym) == 2
+        and libfuzz::quality_rank(libfuzz::Quality::WordPrefix) == 3
+        and libfuzz::quality_rank(libfuzz::Quality::Substring) == 4
+        and libfuzz::quality_rank(libfuzz::Quality::Scattered) == 5
+    );
+    bad = bad + expect_true(
+        "leftover_penalty edge and capped values",
+        libfuzz::leftover_penalty(5, 5, 40) == 0
+        and libfuzz::leftover_penalty(3, 5, 40) == 0
+        and libfuzz::leftover_penalty(20, 4, 0) == 0
+        and libfuzz::leftover_penalty(21, 5, 40) == 4
+        and libfuzz::leftover_penalty(200, 5, 40) == 10
+    );
+    bad = bad + expect_true(
+        "clamp_bonus clamps below 0 and above 10",
+        libfuzz::clamp_bonus(-5) == 0
+        and libfuzz::clamp_bonus(7) == 7
+        and libfuzz::clamp_bonus(25) == 10
+    );
+
+    // ASCII lookup table covers all 7 classes.
+    bad = bad + expect_true(
+        "classify_ascii whitespace",
+        libfuzz::classify_ascii(32) == libfuzz::CC_WHITE
+        and libfuzz::classify_ascii(9) == libfuzz::CC_WHITE
+        and libfuzz::classify_ascii(10) == libfuzz::CC_WHITE
+        and libfuzz::classify_ascii(13) == libfuzz::CC_WHITE
+    );
+    bad = bad + expect_true(
+        "classify_ascii path separators",
+        libfuzz::classify_ascii(47) == libfuzz::CC_PATH_SEP
+        and libfuzz::classify_ascii(92) == libfuzz::CC_PATH_SEP
+    );
+    bad = bad + expect_true(
+        "classify_ascii delimiters",
+        libfuzz::classify_ascii(44) == libfuzz::CC_DELIM
+        and libfuzz::classify_ascii(58) == libfuzz::CC_DELIM
+        and libfuzz::classify_ascii(59) == libfuzz::CC_DELIM
+        and libfuzz::classify_ascii(124) == libfuzz::CC_DELIM
+    );
+    bad = bad + expect_true(
+        "classify_ascii non-word punctuation",
+        libfuzz::classify_ascii(45) == libfuzz::CC_NON_WORD
+        and libfuzz::classify_ascii(95) == libfuzz::CC_NON_WORD
+        and libfuzz::classify_ascii(46) == libfuzz::CC_NON_WORD
+        and libfuzz::classify_ascii(64) == libfuzz::CC_NON_WORD
+    );
+    bad = bad + expect_true(
+        "classify_ascii lower, upper, digit",
+        libfuzz::classify_ascii(97) == libfuzz::CC_LOWER
+        and libfuzz::classify_ascii(122) == libfuzz::CC_LOWER
+        and libfuzz::classify_ascii(65) == libfuzz::CC_UPPER
+        and libfuzz::classify_ascii(90) == libfuzz::CC_UPPER
+        and libfuzz::classify_ascii(48) == libfuzz::CC_DIGIT
+        and libfuzz::classify_ascii(57) == libfuzz::CC_DIGIT
+    );
+    var[mut] lut_ok: bol = true;
+    var[mut] b_i: int = 0;
+    while (b_i < 256) {
+        var got_c: u8 = libfuzz::classify_ascii(libunic::scalar::to_u8(b_i));
+        var[mut] exp_c: u8 = libfuzz::CC_NON_WORD;
+        if (b_i == 32 or (b_i >= 9 and b_i <= 13)) {
+            exp_c = libfuzz::CC_WHITE;
+        } else if (b_i == 47 or b_i == 92) {
+            exp_c = libfuzz::CC_PATH_SEP;
+        } else if (b_i == 44 or b_i == 58 or b_i == 59 or b_i == 124) {
+            exp_c = libfuzz::CC_DELIM;
+        } else if (b_i >= 48 and b_i <= 57) {
+            exp_c = libfuzz::CC_DIGIT;
+        } else if (b_i >= 65 and b_i <= 90) {
+            exp_c = libfuzz::CC_UPPER;
+        } else if (b_i >= 97 and b_i <= 122) {
+            exp_c = libfuzz::CC_LOWER;
+        };
+        if (got_c != exp_c) { lut_ok = false; };
+        b_i = b_i + 1;
+    };
+    bad = bad + expect_true("classify_ascii matches exhaustive 0..255 spec", lut_ok);
+
+    // Unicode classification fallback.
+    bad = bad + expect_true(
+        "classify_cp Unicode categories",
+        libfuzz::classify_cp(201) == libfuzz::CC_UPPER
+        and libfuzz::classify_cp(233) == libfuzz::CC_LOWER
+        and libfuzz::classify_cp(20013) == libfuzz::CC_LOWER
+        and libfuzz::classify_cp(65299) == libfuzz::CC_DIGIT
+        and libfuzz::classify_cp(160) == libfuzz::CC_WHITE
+        and libfuzz::classify_cp(128640) == libfuzz::CC_NON_WORD
+    );
+
+    // Bonus transition matrix across Default, Path, History.
+    bad = bad + expect_true(
+        "bonus_for cur == CC_WHITE is always 0",
+        libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_WHITE, libfuzz::MatchScheme::Default) == 0
+        and libfuzz::bonus_for(libfuzz::CC_LOWER, libfuzz::CC_WHITE, libfuzz::MatchScheme::Path) == 0
+        and libfuzz::bonus_for(libfuzz::CC_PATH_SEP, libfuzz::CC_WHITE, libfuzz::MatchScheme::History) == 0
+    );
+    bad = bad + expect_true(
+        "bonus_for WHITE -> word per scheme",
+        libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 10
+        and libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_LOWER, libfuzz::MatchScheme::Path) == 8
+        and libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_LOWER, libfuzz::MatchScheme::History) == 10
+    );
+    bad = bad + expect_true(
+        "bonus_for PATH_SEP -> word per scheme",
+        libfuzz::bonus_for(libfuzz::CC_PATH_SEP, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 9
+        and libfuzz::bonus_for(libfuzz::CC_PATH_SEP, libfuzz::CC_LOWER, libfuzz::MatchScheme::Path) == 10
+        and libfuzz::bonus_for(libfuzz::CC_PATH_SEP, libfuzz::CC_LOWER, libfuzz::MatchScheme::History) == 8
+    );
+    bad = bad + expect_true(
+        "bonus_for DELIM -> word per scheme",
+        libfuzz::bonus_for(libfuzz::CC_DELIM, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 9
+        and libfuzz::bonus_for(libfuzz::CC_DELIM, libfuzz::CC_LOWER, libfuzz::MatchScheme::Path) == 8
+        and libfuzz::bonus_for(libfuzz::CC_DELIM, libfuzz::CC_LOWER, libfuzz::MatchScheme::History) == 8
+    );
+    bad = bad + expect_true(
+        "bonus_for NON_WORD -> word is 8 across all schemes",
+        libfuzz::bonus_for(libfuzz::CC_NON_WORD, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 8
+        and libfuzz::bonus_for(libfuzz::CC_NON_WORD, libfuzz::CC_UPPER, libfuzz::MatchScheme::Path) == 8
+        and libfuzz::bonus_for(libfuzz::CC_NON_WORD, libfuzz::CC_DIGIT, libfuzz::MatchScheme::History) == 8
+    );
+    bad = bad + expect_true(
+        "bonus_for CamelCase and word->digit is 7",
+        libfuzz::bonus_for(libfuzz::CC_LOWER, libfuzz::CC_UPPER, libfuzz::MatchScheme::Default) == 7
+        and libfuzz::bonus_for(libfuzz::CC_LOWER, libfuzz::CC_DIGIT, libfuzz::MatchScheme::Path) == 7
+        and libfuzz::bonus_for(libfuzz::CC_UPPER, libfuzz::CC_DIGIT, libfuzz::MatchScheme::History) == 7
+        and libfuzz::bonus_for(libfuzz::CC_DIGIT, libfuzz::CC_DIGIT, libfuzz::MatchScheme::Default) == 0
+    );
+    bad = bad + expect_true(
+        "bonus_for WHITE -> non-word/delim/path_sep is 8, mid-word is 0",
+        libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_NON_WORD, libfuzz::MatchScheme::Default) == 8
+        and libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_DELIM, libfuzz::MatchScheme::Path) == 8
+        and libfuzz::bonus_for(libfuzz::CC_WHITE, libfuzz::CC_PATH_SEP, libfuzz::MatchScheme::History) == 8
+        and libfuzz::bonus_for(libfuzz::CC_LOWER, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 0
+        and libfuzz::bonus_for(libfuzz::CC_UPPER, libfuzz::CC_LOWER, libfuzz::MatchScheme::Default) == 0
+        and libfuzz::bonus_for(libfuzz::CC_LOWER, libfuzz::CC_NON_WORD, libfuzz::MatchScheme::Default) == 0
+    );
+
+    // Case detection, ASCII check, and CaseMode resolution.
+    bad = bad + expect_true(
+        "has_uppercase_str ASCII and Unicode",
+        not libfuzz::has_uppercase_str("hello_world")
+        and libfuzz::has_uppercase_str("helloWorld")
+        and not libfuzz::has_uppercase_str("café")
+        and libfuzz::has_uppercase_str("Café")
+        and libfuzz::has_uppercase_str("überÜ")
+        and not libfuzz::has_uppercase_str("東京123")
+    );
+    bad = bad + expect_true(
+        "is_ascii_str detects ASCII vs Unicode",
+        libfuzz::is_ascii_str("src/lib.fol")
+        and libfuzz::is_ascii_str("")
+        and not libfuzz::is_ascii_str("café")
+        and not libfuzz::is_ascii_str("🚀")
+    );
+    bad = bad + expect_true(
+        "resolve_ignore_case across Smart, Ignore, Respect",
+        libfuzz::resolve_ignore_case("foo", libfuzz::CaseMode::Smart)
+        and not libfuzz::resolve_ignore_case("Foo", libfuzz::CaseMode::Smart)
+        and not libfuzz::resolve_ignore_case("cafÉ", libfuzz::CaseMode::Smart)
+        and libfuzz::resolve_ignore_case("Foo", libfuzz::CaseMode::Ignore)
+        and not libfuzz::resolve_ignore_case("foo", libfuzz::CaseMode::Respect)
+    );
+
+    // Zero-alloc diacritic and case normalization.
+    var[mut] dbuf: vec[u32] = {};
+    bad = bad + expect_true(
+        "normalize_cp_into ASCII fast path",
+        libfuzz::normalize_cp_into([mut, bor]dbuf, 65, true, true) == 97
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 65, false, true) == 65
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 122, true, false) == 122
+    );
+    bad = bad + expect_true(
+        "normalize_cp_into Latin diacritics (é, ï, Ü, É)",
+        libfuzz::normalize_cp_into([mut, bor]dbuf, 233, true, true) == 101
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 239, true, true) == 105
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 220, true, true) == 117
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 220, false, true) == 85
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 201, true, true) == 101
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 201, false, true) == 69
+    );
+    bad = bad + expect_true(
+        "normalize_cp_into respects strip_diac = false and preserves Hangul",
+        libfuzz::normalize_cp_into([mut, bor]dbuf, 201, true, false) == 233
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 201, false, false) == 201
+        and libfuzz::normalize_cp_into([mut, bor]dbuf, 44032, true, true) == 44032
+    );
+
+    return bad;
+};

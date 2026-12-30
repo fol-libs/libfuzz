@@ -1,27 +1,21 @@
 use std: pkg = {"std"};
+use libunic: pkg = {"libunic"};
 use libfuzz: loc = {"../src"};
 
 pro[] expect_true(label: str, ok: bol): int = {
     if (ok) {
-        std::io::echo_str("ok   " + label);
+        var _o: str = std::io::echo_str("ok   " + label);
         return 0;
     };
-    std::io::echo_str("FAIL " + label);
+    var _e: str = std::io::echo_str("FAIL " + label);
     return 1;
 };
 
 pro[] main(): int = {
     var[mut] bad: int = 0;
 
-    bad = bad + expect_true(
-        "version constant is non-empty",
-        .len(libfuzz::VERSION) > 0
-    );
-    bad = bad + expect_true(
-        "greeting formats target",
-        libfuzz::greeting("fol") == "hello, fol"
-    );
+    bad = bad + run_classify_tests();
 
-    std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
+    var _f: str = std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
     return bad;
 };
