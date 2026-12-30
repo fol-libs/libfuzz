@@ -1,0 +1,248 @@
+// Tests for M3: Matcher arena, all 5 AtomKind evaluators, extended query grammar, and reuse invariance.
+
+fun[] opt_int_is_some(v: opt[int]): bol = {
+    when (v) {
+        on(_x) { return true; }
+        * { return false; }
+    };
+};
+
+fun[] opt_int_val(v: opt[int], fallback: int): int = {
+    when (v) {
+        on(x) { return x; }
+        * { return fallback; }
+    };
+};
+
+fun[] spans_equal(a[bor]: vec[libfuzz::MatchSpan], b[bor]: vec[libfuzz::MatchSpan]): bol = {
+    if (.len(a) != .len(b)) { return false; };
+    var[mut] i: int = 0;
+    while (i < .len(a)) {
+        if (
+            a[i].byte_start != b[i].byte_start
+            or a[i].byte_end != b[i].byte_end
+            or a[i].char_start != b[i].char_start
+            or a[i].char_end != b[i].char_end
+        ) {
+            return false;
+        };
+        i = i + 1;
+    };
+    return true;
+};
+
+pro[] run_query_tests(): int = {
+    var[mut] bad: int = 0;
+    var[mut] m: libfuzz::Matcher = libfuzz::matcher_default();
+
+    // 1. Space-separated AND clauses.
+    var q_and: libfuzz::Query = libfuzz::parse_query("push git", m.cfg);
+    bad = bad + expect_true(
+        "query AND: 'push git' matches 'git push origin main' and rejects 'git pull'",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git push origin main", [bor]q_and))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git pull origin main", [bor]q_and))
+    );
+
+    // 2. OR clauses with '|'.
+    var q_or: libfuzz::Query = libfuzz::parse_query(".fol$ | .rs$", m.cfg);
+    bad = bad + expect_true(
+        "query OR: '.fol$ | .rs$' matches .fol and .rs, rejects .py",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol", [bor]q_or))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/main.rs", [bor]q_or))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/app.py", [bor]q_or))
+    );
+
+    // 3. Combined AND + OR clauses.
+    var q_and_or: libfuzz::Query = libfuzz::parse_query("^src/ .fol$ | .rs$", m.cfg);
+    bad = bad + expect_true(
+        "query AND+OR: '^src/ .fol$ | .rs$'",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/query.fol", [bor]q_and_or))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/main.rs", [bor]q_and_or))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "test/query.fol", [bor]q_and_or))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/readme.md", [bor]q_and_or))
+    );
+
+    // 4. Exact substring ('needle) prefers higher-bonus boundary occurrence.
+    var q_sub: libfuzz::Query = libfuzz::parse_query("'argo", m.cfg);
+    bad = bad + expect_true(
+        "query Substring: 'argo matches cargo and rejects c_a_r_g_o",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "cargo", [bor]q_sub))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "c_a_r_g_o", [bor]q_sub))
+    );
+    var sp_sub_bound: vec[libfuzz::MatchSpan] = libfuzz::matched_byte_spans([mut, bor]m, "foobar foo", "'foo");
+    var sp_sub_best: vec[libfuzz::MatchSpan] = libfuzz::matched_byte_spans([mut, bor]m, "xfoo_foo", "'foo");
+    bad = bad + expect_true(
+        "Substring chooses higher-bonus word-boundary occurrence over earlier mid-word",
+        .len(sp_sub_bound) == 1 and sp_sub_bound[0].byte_start == 0 and sp_sub_bound[0].byte_end == 3
+        and .len(sp_sub_best) == 1 and sp_sub_best[0].byte_start == 5 and sp_sub_best[0].byte_end == 8
+    );
+
+    // 5. Prefix (^), Suffix ($), and Exact (^...$) anchors.
+    var q_pre: libfuzz::Query = libfuzz::parse_query("^src/", m.cfg);
+    var q_suf: libfuzz::Query = libfuzz::parse_query(".fol$", m.cfg);
+    var q_ex: libfuzz::Query = libfuzz::parse_query("^lib.fol$", m.cfg);
+    bad = bad + expect_true(
+        "query anchors ^prefix, suffix$, ^exact$",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol", [bor]q_pre))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "a/src/lib.fol", [bor]q_pre))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol", [bor]q_suf))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol.bak", [bor]q_suf))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "lib.fol", [bor]q_ex))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol", [bor]q_ex))
+    );
+
+    // 6. Negation (!test, !'foo, !^src/, !.tmp$) and negation-only score == 0.
+    var q_neg: libfuzz::Query = libfuzz::parse_query("lib !test !^old/ !.tmp$", m.cfg);
+    var q_neg_only: libfuzz::Query = libfuzz::parse_query("!test", m.cfg);
+    var q_neg_q: libfuzz::Query = libfuzz::parse_query("!'foo", m.cfg);
+    var sc_neg_only: opt[int] = libfuzz::matcher_score_query([mut, bor]m, "src/very_long_file_name.fol", [bor]q_neg_only);
+    bad = bad + expect_true(
+        "query negation !, !', !^, !$ and negation-only scores 0",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.fol", [bor]q_neg))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "test/lib_test.fol", [bor]q_neg))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "old/lib.fol", [bor]q_neg))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "src/lib.tmp", [bor]q_neg))
+        and opt_int_is_some(sc_neg_only) and opt_int_val(sc_neg_only, -1) == 0
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "bar", [bor]q_neg_q))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "foobar", [bor]q_neg_q))
+    );
+
+    // 7. Escaped spaces and escaped operator prefixes/suffixes.
+    var q_esc_sp: libfuzz::Query = libfuzz::parse_query("'git\\ commit", m.cfg);
+    var q_esc_car: libfuzz::Query = libfuzz::parse_query("\\^foo", m.cfg);
+    var q_esc_qt: libfuzz::Query = libfuzz::parse_query("\\'bar", m.cfg);
+    var q_esc_bang: libfuzz::Query = libfuzz::parse_query("\\!baz", m.cfg);
+    var q_esc_pipe: libfuzz::Query = libfuzz::parse_query("\\|", m.cfg);
+    var q_esc_dol: libfuzz::Query = libfuzz::parse_query("foo\\$", m.cfg);
+    bad = bad + expect_true(
+        "escaped space and escaped operators (\\^, \\', \\!, \\|, \\$)",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git commit -m hi", [bor]q_esc_sp))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git x commit", [bor]q_esc_sp))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "x^foo", [bor]q_esc_car))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "foo", [bor]q_esc_car))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "a'bar", [bor]q_esc_qt))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "a!baz", [bor]q_esc_bang))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "a | b", [bor]q_esc_pipe))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "foo$bar", [bor]q_esc_dol))
+    );
+
+    // 8. Per-atom smart-case.
+    var q_sc: libfuzz::Query = libfuzz::parse_query("foo BAR", m.cfg);
+    var q_all_lc: libfuzz::Query = libfuzz::parse_query("foo bar", m.cfg);
+    bad = bad + expect_true(
+        "smart-case per atom: 'foo BAR' enforces case on BAR only",
+        opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "FOO_BAR", [bor]q_sc))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "foo_bar", [bor]q_sc))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "FOO_BAR", [bor]q_all_lc))
+    );
+
+    // 9. MatchPreset::Tight defaults to Substring and toggles back to Fuzzy with leading '.
+    var q_tight_plain: libfuzz::Query = libfuzz::parse_query_preset("gco", libfuzz::MatchPreset::Tight, m.cfg);
+    var q_tight_toggle: libfuzz::Query = libfuzz::parse_query_preset("'gco", libfuzz::MatchPreset::Tight, m.cfg);
+    bad = bad + expect_true(
+        "MatchPreset::Tight rejects fuzzy 'gco' but accepts toggled ''gco'",
+        not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git checkout", [bor]q_tight_plain))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git checkout", [bor]q_tight_toggle))
+    );
+
+    // 10. Malformed / incomplete live-typing queries never panic.
+    var live_inputs: vec[str] = { "", "   ", "!", "^", "$", "'", "^$", "!^", "!$", "!'", "|", "a |", "| b", "a | | b", "foo\\" };
+    var[mut] live_ok: bol = true;
+    var[mut] li: int = 0;
+    while (li < .len(live_inputs)) {
+        var ql: libfuzz::Query = libfuzz::parse_query(live_inputs[li], m.cfg);
+        var _mr: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]m, "alpha beta", [bor]ql);
+        li = li + 1;
+    };
+    bad = bad + expect_true("malformed/incomplete live-typing queries never panic", live_ok);
+
+    // 11. Multi-atom overlapping span coalescing ("car argo" on "cargo" -> single span [0..5]).
+    var sp_coal: vec[libfuzz::MatchSpan] = libfuzz::matched_byte_spans([mut, bor]m, "cargo", "car argo");
+    var idx_coal: vec[int] = libfuzz::matched_char_indices([mut, bor]m, "cargo", "car argo");
+    bad = bad + expect_true(
+        "multi-atom overlapping spans coalesce to [0..5] with unique char indices",
+        .len(sp_coal) == 1
+        and sp_coal[0].byte_start == 0 and sp_coal[0].byte_end == 5
+        and .len(idx_coal) == 5
+        and idx_coal[0] == 0 and idx_coal[4] == 4
+    );
+
+    // 12. NFD needle matches NFC haystack and vice versa via Matcher.
+    var nfd_needle: str = "café";
+    var sp_nfd_nfc: vec[libfuzz::MatchSpan] = libfuzz::matched_byte_spans([mut, bor]m, "café au lait", nfd_needle);
+    var sp_nfc_nfd: vec[libfuzz::MatchSpan] = libfuzz::matched_byte_spans([mut, bor]m, "café au lait", "café");
+    bad = bad + expect_true(
+        "NFD needle matches NFC haystack and NFC needle matches NFD haystack with exact byte spans",
+        .len(sp_nfd_nfc) == 1 and sp_nfd_nfc[0].byte_start == 0 and sp_nfd_nfc[0].byte_end == 5
+        and .len(sp_nfc_nfd) == 1 and sp_nfc_nfd[0].byte_start == 0 and sp_nfc_nfd[0].byte_end == 6
+    );
+
+    // 13. Matcher arena reuse invariance across diverse ASCII/Unicode/NFC/NFD/short/long inputs.
+    var corpus: vec[str] = {
+        "src/lib.fol",
+        "src/matcher.fol",
+        "café au lait",
+        "café au lait",
+        "東京タワー",
+        "🚀 rocket 🔥",
+        "cargo run --example --release",
+        "getUserNameById",
+        "a",
+        "",
+        "ÜBER_long_identifier_with_many_parts_0123456789",
+    };
+    var queries: vec[str] = { "src", "cafe", "東タ", "🚀r", "cre", "gun", "uber", "fol$ | .rs$" };
+    var[mut] reused: libfuzz::Matcher = libfuzz::matcher_default();
+    var[mut] reuse_ok: bol = true;
+    var[mut] qi: int = 0;
+    while (qi < .len(queries) and reuse_ok) {
+        var q_cur: libfuzz::Query = libfuzz::parse_query(queries[qi], reused.cfg);
+        var[mut] ci: int = 0;
+        while (ci < .len(corpus) and reuse_ok) {
+            var[mut] fresh: libfuzz::Matcher = libfuzz::matcher_default();
+            var r_reused: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]reused, corpus[ci], [bor]q_cur);
+            var r_fresh: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]fresh, corpus[ci], [bor]q_cur);
+            var s_only: opt[int] = libfuzz::matcher_score_query([mut, bor]reused, corpus[ci], [bor]q_cur);
+            when (r_reused) {
+                on(mr1) {
+                    when (r_fresh) {
+                        on(mr2) {
+                            if (
+                                mr1.score != mr2.score
+                                or not spans_equal([bor]mr1.byte_spans, [bor]mr2.byte_spans)
+                                or opt_int_val(s_only, -999999) != mr1.score
+                            ) {
+                                reuse_ok = false;
+                            };
+                        }
+                        * { reuse_ok = false; }
+                    };
+                }
+                * {
+                    when (r_fresh) {
+                        on(_x) { reuse_ok = false; }
+                        * {}
+                    };
+                    if (opt_int_is_some(s_only)) { reuse_ok = false; };
+                }
+            };
+            ci = ci + 1;
+        };
+        qi = qi + 1;
+    };
+    bad = bad + expect_true("Matcher reuse invariance matches fresh Matcher bit-for-bit", reuse_ok);
+
+    // 14. matcher_score_str and matcher_match_str one-shot APIs.
+    var s_str: opt[int] = libfuzz::matcher_score_str([mut, bor]m, "cargo run --example", "cre");
+    var m_str: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]m, "cargo run --example", "cre");
+    var[mut] str_ok: bol = false;
+    when (m_str) {
+        on(mr) {
+            str_ok = opt_int_val(s_str, -999999) == mr.score and .len(mr.byte_spans) == 3;
+        }
+        * {}
+    };
+    bad = bad + expect_true("matcher_score_str matches matcher_match_str", str_ok);
+
+    return bad;
+};
