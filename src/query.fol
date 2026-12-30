@@ -250,19 +250,51 @@ fun sort_dedup_indices(src[bor]: vec[int]): vec[int] = {
     return out;
 };
 
-// Score haystack against a pre-parsed extended Query without collecting highlight spans.
-pro[exp] matcher_score_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[int] = {
+typ ScoreQuality: rec = {
+    score: int,
+    quality: Quality,
+};
+
+fun classify_query_quality(
+    hay_ci[bor]: vec[u32],
+    q[bor]: Query,
+    pos_clauses: int,
+    single_ci: int,
+    single_ai: int,
+    cfg: FuzzConfig,
+): Quality = {
+    if (q.empty or not q.has_positive or pos_clauses <= 0) {
+        return Quality::Scattered;
+    };
+    if (pos_clauses == 1 and single_ci >= 0 and single_ai >= 0) {
+        if (q.clauses[single_ci].atoms[single_ai].ignore_case) {
+            return classify_quality_cps(hay_ci, [bor]q.clauses[single_ci].atoms[single_ai].norm_cps);
+        };
+        var folded: vec[u32] = fold_cps_ci([bor]q.clauses[single_ci].atoms[single_ai].norm_cps);
+        return classify_quality_cps(hay_ci, [bor]folded);
+    };
+    var raw_ci: vec[u32] = normalize_needle_cps(q.raw, true, cfg.normalize_diacritics, cfg.max_needle_len);
+    return classify_quality_cps(hay_ci, [bor]raw_ci);
+};
+
+// Evaluate score and 6-level Quality for haystack against Query without running DP traceback.
+pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[ScoreQuality] = {
     if (q.empty) {
-        return 0;
+        return { score = 0, quality = Quality::Scattered };
     };
     matcher_prepare_haystack(m, haystack);
+    var cfg: FuzzConfig = m.cfg;
     var[mut] total: int = 0;
+    var[mut] pos_clauses: int = 0;
+    var[mut] single_ci: int = -1;
+    var[mut] single_ai: int = -1;
     var cn: int = .len(q.clauses);
     var[mut] ci: int = 0;
     while (ci < cn) {
         var an: int = .len(q.clauses[ci].atoms);
         var[mut] pos_matched: bol = false;
         var[mut] best_pos: int = SCORE_NEG_INF;
+        var[mut] best_ai: int = -1;
         var[mut] neg_matched: bol = false;
         var[mut] ai: int = 0;
         while (ai < an) {
@@ -279,6 +311,7 @@ pro[exp] matcher_score_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
                         if (not pos_matched or sc > best_pos) {
                             pos_matched = true;
                             best_pos = sc;
+                            best_ai = ai;
                         };
                     }
                     * {}
@@ -288,15 +321,30 @@ pro[exp] matcher_score_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
         };
         if (pos_matched) {
             total = total + best_pos;
+            pos_clauses = pos_clauses + 1;
+            if (pos_clauses == 1) {
+                single_ci = ci;
+                single_ai = best_ai;
+            };
         } else if (not neg_matched) {
             return nil;
         };
         ci = ci + 1;
     };
     if (q.has_positive) {
-        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, m.cfg.leftover_penalty_cap);
+        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, cfg.leftover_penalty_cap);
     };
-    return total;
+    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, cfg);
+    return { score = total, quality = qual };
+};
+
+// Score haystack against a pre-parsed extended Query without collecting highlight spans.
+pro[exp] matcher_score_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[int] = {
+    var sq_res: opt[ScoreQuality] = matcher_score_quality_query(m, haystack, q);
+    when (sq_res) {
+        on(sq) { return sq.score; }
+        * { return nil; }
+    };
 };
 
 // Match haystack against a pre-parsed extended Query, returning score, quality, char indices, and UTF-8 byte spans.
@@ -311,13 +359,18 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
     };
     matcher_prepare_haystack(m, haystack);
     m.merged_indices.clear();
+    var cfg: FuzzConfig = m.cfg;
     var[mut] total: int = 0;
+    var[mut] pos_clauses: int = 0;
+    var[mut] single_ci: int = -1;
+    var[mut] single_ai: int = -1;
     var cn: int = .len(q.clauses);
     var[mut] ci: int = 0;
     while (ci < cn) {
         var an: int = .len(q.clauses[ci].atoms);
         var[mut] pos_matched: bol = false;
         var[mut] best_pos: int = SCORE_NEG_INF;
+        var[mut] best_ai: int = -1;
         var[mut] best_idx: vec[int] = {};
         var[mut] neg_matched: bol = false;
         var[mut] ai: int = 0;
@@ -335,6 +388,7 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
                         if (not pos_matched or sc > best_pos) {
                             pos_matched = true;
                             best_pos = sc;
+                            best_ai = ai;
                             best_idx.clear();
                             var[mut] k: int = 0;
                             while (k < .len(m.scratch_indices)) {
@@ -350,6 +404,11 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
         };
         if (pos_matched) {
             total = total + best_pos;
+            pos_clauses = pos_clauses + 1;
+            if (pos_clauses == 1) {
+                single_ci = ci;
+                single_ai = best_ai;
+            };
             var[mut] k: int = 0;
             while (k < .len(best_idx)) {
                 m.merged_indices.push(best_idx[k]);
@@ -361,11 +420,11 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
         ci = ci + 1;
     };
     if (q.has_positive) {
-        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, m.cfg.leftover_penalty_cap);
+        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, cfg.leftover_penalty_cap);
     };
     var unique_idx: vec[int] = sort_dedup_indices([bor]m.merged_indices);
     var spans: vec[MatchSpan] = matcher_indices_to_spans([bor]m, [bor]unique_idx);
-    var qual: Quality = infer_match_quality(.len(m.hay_cps_ci), [bor]unique_idx);
+    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, cfg);
     return {
         score = total,
         quality = qual,

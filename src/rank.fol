@@ -1,0 +1,317 @@
+// Batch ranking, O(N log k) bounded top-K heap selection, deterministic tie-breaking, and frecency scoring.
+
+// Compute oslo frecency score: runs / (1 + ln(1 + max(0, age_hours))).
+fun[exp] frecency_score(runs: int, age_hours: flt): flt = {
+    if (runs <= 0) { return 0.0; };
+    var[mut] age: flt = age_hours;
+    if (age < 0.0) { age = 0.0; };
+    return .int_to_flt(runs) / (1.0 + .ln(1.0 + age));
+};
+
+// Convert frecency score into an additive integer bonus scaled by weight.
+fun[exp] frecency_bonus(runs: int, age_hours: flt, weight: flt): int = {
+    if (runs <= 0 or weight <= 0.0) { return 0; };
+    var prod: flt = frecency_score(runs, age_hours) * weight;
+    if (prod <= 0.0) { return 0; };
+    return .flt_to_int(prod + 0.5);
+};
+
+fun str_lex_less(a: str, b: str): bol = {
+    var na: int = .len(a);
+    var nb: int = .len(b);
+    var[mut] lim: int = na;
+    if (nb < lim) { lim = nb; };
+    var[mut] i: int = 0;
+    while (i < lim) {
+        var ba: int = .str_byte(a, i);
+        var bb: int = .str_byte(b, i);
+        if (ba != bb) {
+            return ba < bb;
+        };
+        i = i + 1;
+    };
+    return na < nb;
+};
+
+// Strict total order over RankedItem: returns true iff a ranks strictly ahead of b.
+fun ranked_better(a[bor]: RankedItem, b[bor]: RankedItem, items[bor]: vec[str], order: RankOrder): bol = {
+    var qa: int = quality_rank(a.quality);
+    var qb: int = quality_rank(b.quality);
+    when (order) {
+        is(RankOrder::QualityFirst) {
+            if (qa != qb) { return qa < qb; };
+            if (a.total_score != b.total_score) { return a.total_score > b.total_score; };
+        }
+        is(RankOrder::ScoreFirst) {
+            if (a.total_score != b.total_score) { return a.total_score > b.total_score; };
+            if (qa != qb) { return qa < qb; };
+        }
+    };
+    var la: int = .len(items[a.index]);
+    var lb: int = .len(items[b.index]);
+    if (la != lb) { return la < lb; };
+    if (items[a.index] != items[b.index]) {
+        return str_lex_less(items[a.index], items[b.index]);
+    };
+    return a.index < b.index;
+};
+
+// Sift down in a worst-on-top heap (root is worse than all children under ranked_better).
+pro heap_sift_down_worst(
+    heap[mut, bor]: vec[RankedItem],
+    start: int,
+    end_ex: int,
+    items[bor]: vec[str],
+    order: RankOrder,
+): non = {
+    var[mut] root: int = start;
+    while (true) {
+        var left: int = root * 2 + 1;
+        if (left >= end_ex) { break; };
+        var[mut] worst: int = root;
+        if (ranked_better([bor]heap[worst], [bor]heap[left], items, order)) {
+            worst = left;
+        };
+        var right: int = left + 1;
+        if (right < end_ex and ranked_better([bor]heap[worst], [bor]heap[right], items, order)) {
+            worst = right;
+        };
+        if (worst == root) { break; };
+        var tmp: RankedItem = heap[root];
+        heap[root] = heap[worst];
+        heap[worst] = tmp;
+        root = worst;
+    };
+    return;
+};
+
+// Sift up in a worst-on-top heap.
+pro heap_sift_up_worst(
+    heap[mut, bor]: vec[RankedItem],
+    idx: int,
+    items[bor]: vec[str],
+    order: RankOrder,
+): non = {
+    var[mut] cur: int = idx;
+    while (cur > 0) {
+        var parent: int = (cur - 1) / 2;
+        if (ranked_better([bor]heap[parent], [bor]heap[cur], items, order)) {
+            var tmp: RankedItem = heap[parent];
+            heap[parent] = heap[cur];
+            heap[cur] = tmp;
+            cur = parent;
+        } else {
+            break;
+        };
+    };
+    return;
+};
+
+// Sort a vector of RankedItems into best-first order via O(N log N) in-place heapsort.
+pro sort_ranked_items(
+    ranked[mut, bor]: vec[RankedItem],
+    items[bor]: vec[str],
+    order: RankOrder,
+): non = {
+    var n: int = .len(ranked);
+    if (n <= 1) { return; };
+    var[mut] start: int = (n / 2) - 1;
+    while (start >= 0) {
+        heap_sift_down_worst(ranked, start, n, items, order);
+        start = start - 1;
+    };
+    var[mut] end_i: int = n - 1;
+    while (end_i > 0) {
+        var tmp: RankedItem = ranked[0];
+        ranked[0] = ranked[end_i];
+        ranked[end_i] = tmp;
+        heap_sift_down_worst(ranked, 0, end_i, items, order);
+        end_i = end_i - 1;
+    };
+    return;
+};
+
+fun offset_at(offsets[bor]: vec[int], idx: int): int = {
+    if (idx >= 0 and idx < .len(offsets)) {
+        return offsets[idx];
+    };
+    return 0;
+};
+
+// Rank all matching items against a pre-parsed Query with external additive score offsets.
+pro[exp] rank_items_with_offsets(
+    m[mut, bor]: Matcher,
+    q[bor]: Query,
+    items[bor]: vec[str],
+    offsets[bor]: vec[int],
+    collect_spans: bol,
+): vec[RankedItem] = {
+    var n: int = .len(items);
+    var order: RankOrder = m.cfg.rank_order;
+    var[mut] out: vec[RankedItem] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var bonus: int = offset_at(offsets, i);
+        if (collect_spans) {
+            var res: opt[MatchResult] = matcher_match_query(m, items[i], q);
+            when (res) {
+                on(mr) {
+                    out.push({
+                        index = i,
+                        score = mr.score,
+                        quality = mr.quality,
+                        bonus_score = bonus,
+                        total_score = mr.score + bonus,
+                        spans = mr.byte_spans,
+                    });
+                }
+                * {}
+            };
+        } else {
+            var sq_res: opt[ScoreQuality] = matcher_score_quality_query(m, items[i], q);
+            when (sq_res) {
+                on(sq) {
+                    out.push({
+                        index = i,
+                        score = sq.score,
+                        quality = sq.quality,
+                        bonus_score = bonus,
+                        total_score = sq.score + bonus,
+                        spans = {},
+                    });
+                }
+                * {}
+            };
+        };
+        i = i + 1;
+    };
+    sort_ranked_items([mut, bor]out, items, order);
+    return out;
+};
+
+// Rank all matching items against a pre-parsed Query.
+pro[exp] rank_items_query(
+    m[mut, bor]: Matcher,
+    q[bor]: Query,
+    items[bor]: vec[str],
+    collect_spans: bol,
+): vec[RankedItem] = {
+    var empty_offsets: vec[int] = {};
+    return rank_items_with_offsets(m, q, items, [bor]empty_offsets, collect_spans);
+};
+
+// Parse query_str and rank all matching items.
+pro[exp] rank_items(
+    m[mut, bor]: Matcher,
+    query_str: str,
+    items[bor]: vec[str],
+    collect_spans: bol,
+): vec[RankedItem] = {
+    var cfg: FuzzConfig = m.cfg;
+    var q: Query = parse_query(query_str, cfg);
+    return rank_items_query(m, [bor]q, items, collect_spans);
+};
+
+// Select the exact top-K matching items using a bounded worst-on-top heap and 2-phase span collection.
+pro[exp] rank_top_k_with_offsets(
+    m[mut, bor]: Matcher,
+    q[bor]: Query,
+    items[bor]: vec[str],
+    offsets[bor]: vec[int],
+    k: int,
+    collect_spans: bol,
+): vec[RankedItem] = {
+    if (k <= 0) {
+        return {};
+    };
+    var n: int = .len(items);
+    if (n == 0) {
+        return {};
+    };
+    var order: RankOrder = m.cfg.rank_order;
+    var[mut] heap: vec[RankedItem] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var sq_res: opt[ScoreQuality] = matcher_score_quality_query(m, items[i], q);
+        when (sq_res) {
+            on(sq) {
+                var bonus: int = offset_at(offsets, i);
+                var cand: RankedItem = {
+                    index = i,
+                    score = sq.score,
+                    quality = sq.quality,
+                    bonus_score = bonus,
+                    total_score = sq.score + bonus,
+                    spans = {},
+                };
+                if (.len(heap) < k) {
+                    heap.push(cand);
+                    heap_sift_up_worst([mut, bor]heap, .len(heap) - 1, items, order);
+                } else if (ranked_better([bor]cand, [bor]heap[0], items, order)) {
+                    heap[0] = cand;
+                    heap_sift_down_worst([mut, bor]heap, 0, k, items, order);
+                };
+            }
+            * {}
+        };
+        i = i + 1;
+    };
+
+    var hlen: int = .len(heap);
+    var[mut] end_i: int = hlen - 1;
+    while (end_i > 0) {
+        var tmp: RankedItem = heap[0];
+        heap[0] = heap[end_i];
+        heap[end_i] = tmp;
+        heap_sift_down_worst([mut, bor]heap, 0, end_i, items, order);
+        end_i = end_i - 1;
+    };
+
+    if (collect_spans) {
+        var[mut] j: int = 0;
+        while (j < hlen) {
+            var idx: int = heap[j].index;
+            var res: opt[MatchResult] = matcher_match_query(m, items[idx], q);
+            when (res) {
+                on(mr) {
+                    heap[j] = {
+                        index = heap[j].index,
+                        score = heap[j].score,
+                        quality = heap[j].quality,
+                        bonus_score = heap[j].bonus_score,
+                        total_score = heap[j].total_score,
+                        spans = mr.byte_spans,
+                    };
+                }
+                * {}
+            };
+            j = j + 1;
+        };
+    };
+    return heap;
+};
+
+// Select the exact top-K matching items against a pre-parsed Query.
+pro[exp] rank_top_k_query(
+    m[mut, bor]: Matcher,
+    q[bor]: Query,
+    items[bor]: vec[str],
+    k: int,
+    collect_spans: bol,
+): vec[RankedItem] = {
+    var empty_offsets: vec[int] = {};
+    return rank_top_k_with_offsets(m, q, items, [bor]empty_offsets, k, collect_spans);
+};
+
+// Parse query_str and select the exact top-K matching items.
+pro[exp] rank_top_k(
+    m[mut, bor]: Matcher,
+    query_str: str,
+    items[bor]: vec[str],
+    k: int,
+    collect_spans: bol,
+): vec[RankedItem] = {
+    var cfg: FuzzConfig = m.cfg;
+    var q: Query = parse_query(query_str, cfg);
+    return rank_top_k_query(m, [bor]q, items, k, collect_spans);
+};

@@ -1,0 +1,172 @@
+// Tests for M4: rank_items, bounded min-heap rank_top_k parity, QualityFirst vs ScoreFirst, frecency, and quick_* facade.
+
+fun[] ranked_slice_equal(
+    full[bor]: vec[libfuzz::RankedItem],
+    top[bor]: vec[libfuzz::RankedItem],
+    k: int,
+): bol = {
+    var[mut] exp_len: int = .len(full);
+    if (k < exp_len) { exp_len = k; };
+    if (k <= 0) { exp_len = 0; };
+    if (.len(top) != exp_len) { return false; };
+    var[mut] i: int = 0;
+    while (i < exp_len) {
+        if (
+            full[i].index != top[i].index
+            or full[i].score != top[i].score
+            or libfuzz::quality_rank(full[i].quality) != libfuzz::quality_rank(top[i].quality)
+            or full[i].bonus_score != top[i].bonus_score
+            or full[i].total_score != top[i].total_score
+            or not spans_equal([bor]full[i].spans, [bor]top[i].spans)
+        ) {
+            return false;
+        };
+        i = i + 1;
+    };
+    return true;
+};
+
+pro[] run_rank_tests(): int = {
+    var[mut] bad: int = 0;
+    var items: vec[str] = {
+        "src/zebra_cargo_tool.fol",
+        "cargo-nextest-runner",
+        "cargo",
+        "cargo run --example",
+        "cargo build --release",
+        "c_a_r_g_o_scattered",
+        "my_cargo_helper",
+        "cargo_a",
+        "cargo_b",
+        "unrelated_item",
+        "cargo_fmt",
+        "src/cargo/mod.fol",
+    };
+
+    // 1. rank_top_k == rank_items[0..k] bit-for-bit for ScoreFirst & QualityFirst, spans false/true, k=0,1,5,N,N+5.
+    var ks: vec[int] = { 0, 1, 5, 12, 17 };
+    var[mut] m_sf: libfuzz::Matcher = libfuzz::matcher_default();
+    var[mut] m_qf: libfuzz::Matcher = libfuzz::matcher_new(libfuzz::config_history());
+    var full_sf_ns: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_sf, "cargo", [bor]items, false);
+    var full_sf_sp: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_sf, "cargo", [bor]items, true);
+    var full_qf_ns: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_qf, "cargo", [bor]items, false);
+    var full_qf_sp: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_qf, "cargo", [bor]items, true);
+
+    var[mut] topk_ok: bol = .len(full_sf_ns) == 11 and full_sf_ns[0].index == 2;
+    var[mut] ki: int = 0;
+    while (ki < .len(ks) and topk_ok) {
+        var k: int = ks[ki];
+        var t_sf_ns: vec[libfuzz::RankedItem] = libfuzz::rank_top_k([mut, bor]m_sf, "cargo", [bor]items, k, false);
+        var t_sf_sp: vec[libfuzz::RankedItem] = libfuzz::rank_top_k([mut, bor]m_sf, "cargo", [bor]items, k, true);
+        var t_qf_ns: vec[libfuzz::RankedItem] = libfuzz::rank_top_k([mut, bor]m_qf, "cargo", [bor]items, k, false);
+        var t_qf_sp: vec[libfuzz::RankedItem] = libfuzz::rank_top_k([mut, bor]m_qf, "cargo", [bor]items, k, true);
+        if (
+            not ranked_slice_equal([bor]full_sf_ns, [bor]t_sf_ns, k)
+            or not ranked_slice_equal([bor]full_sf_sp, [bor]t_sf_sp, k)
+            or not ranked_slice_equal([bor]full_qf_ns, [bor]t_qf_ns, k)
+            or not ranked_slice_equal([bor]full_qf_sp, [bor]t_qf_sp, k)
+        ) {
+            topk_ok = false;
+        };
+        ki = ki + 1;
+    };
+    bad = bad + expect_true(
+        "rank_top_k matches rank_items[0..k] bit-for-bit across k=0,1,5,N,N+5, both orders, spans true/false",
+        topk_ok
+    );
+
+    // 2. Deterministic tie-breaking across shuffled input orders.
+    var order_a: vec[str] = { "cargo_b", "cargo_a", "cargo_c" };
+    var order_b: vec[str] = { "cargo_c", "cargo_b", "cargo_a" };
+    var ra: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_sf, "cargo", [bor]order_a, false);
+    var rb: vec[libfuzz::RankedItem] = libfuzz::rank_items([mut, bor]m_sf, "cargo", [bor]order_b, false);
+    bad = bad + expect_true(
+        "deterministic tie-breaking produces identical lex order across shuffled inputs",
+        .len(ra) == 3 and .len(rb) == 3
+        and order_a[ra[0].index] == "cargo_a" and order_b[rb[0].index] == "cargo_a"
+        and order_a[ra[1].index] == "cargo_b" and order_b[rb[1].index] == "cargo_b"
+        and order_a[ra[2].index] == "cargo_c" and order_b[rb[2].index] == "cargo_c"
+    );
+
+    // 3. QualityFirst vs ScoreFirst contrast with offsets: QualityFirst never lets offset override stronger Quality tier.
+    var hist_items: vec[str] = {
+        "cargo build --release",
+        "cabaret_runner",
+    };
+    var offsets: vec[int] = { 0, 500 };
+    var q_cbr_qf: libfuzz::Query = libfuzz::parse_query("cbr", m_qf.cfg);
+    var q_cbr_sf: libfuzz::Query = libfuzz::parse_query("cbr", m_sf.cfg);
+    var r_qf: vec[libfuzz::RankedItem] = libfuzz::rank_top_k_with_offsets(
+        [mut, bor]m_qf, [bor]q_cbr_qf, [bor]hist_items, [bor]offsets, 2, true
+    );
+    var r_sf: vec[libfuzz::RankedItem] = libfuzz::rank_top_k_with_offsets(
+        [mut, bor]m_sf, [bor]q_cbr_sf, [bor]hist_items, [bor]offsets, 2, true
+    );
+    bad = bad + expect_true(
+        "QualityFirst keeps Acronym above Scattered despite +500 offset, while ScoreFirst promotes +500 offset",
+        .len(r_qf) == 2 and r_qf[0].index == 0 and libfuzz::quality_rank(r_qf[0].quality) == 2
+        and .len(r_sf) == 2 and r_sf[0].index == 1
+    );
+
+    // 4. Within the same Quality tier, frecency offset breaks ties in favor of the frequently run command.
+    var tie_items: vec[str] = { "cargo_alpha", "cargo_beta" };
+    var tie_offsets: vec[int] = {
+        libfuzz::frecency_bonus(1, 72.0, 16.0),
+        libfuzz::frecency_bonus(20, 0.5, 16.0),
+    };
+    var q_tie: libfuzz::Query = libfuzz::parse_query("cargo", m_qf.cfg);
+    var r_tie: vec[libfuzz::RankedItem] = libfuzz::rank_top_k_with_offsets(
+        [mut, bor]m_qf, [bor]q_tie, [bor]tie_items, [bor]tie_offsets, 2, false
+    );
+    bad = bad + expect_true(
+        "frecency offset promotes frequently used command within the same Quality tier",
+        .len(r_tie) == 2 and r_tie[0].index == 1 and r_tie[0].bonus_score > r_tie[1].bonus_score
+    );
+
+    // 5. frecency_score numerical accuracy, clamping, and monotonicity.
+    var f_zero: flt = libfuzz::frecency_score(0, 1.0);
+    var f_neg_runs: flt = libfuzz::frecency_score(-5, 1.0);
+    var f_now: flt = libfuzz::frecency_score(10, 0.0);
+    var f_neg_age: flt = libfuzz::frecency_score(10, -4.0);
+    var f_old: flt = libfuzz::frecency_score(10, 24.0);
+    var f_more_runs: flt = libfuzz::frecency_score(20, 24.0);
+    var f_e: flt = libfuzz::frecency_score(2, 1.718281828459045);
+    var f_e_err: flt = f_e - 1.0;
+    var[mut] abs_err: flt = f_e_err;
+    if (abs_err < 0.0) { abs_err = 0.0 - abs_err; };
+    bad = bad + expect_true(
+        "frecency_score handles <=0 runs, negative age clamp, monotonicity, and ln(e)=1 accuracy",
+        f_zero == 0.0
+        and f_neg_runs == 0.0
+        and f_now == 10.0
+        and f_neg_age == 10.0
+        and f_now > f_old
+        and f_more_runs > f_old
+        and abs_err < 0.000001
+        and libfuzz::frecency_bonus(0, 0.0, 16.0) == 0
+        and libfuzz::frecency_bonus(10, 0.0, 16.0) == 160
+    );
+
+    // 6. Top-level quick_score / quick_match facade parity with Matcher.
+    var qs: opt[int] = libfuzz::quick_score("cargo build --release", "cbr");
+    var qm: opt[libfuzz::MatchResult] = libfuzz::quick_match("cargo build --release", "cbr");
+    var ms: opt[int] = libfuzz::matcher_score_str([mut, bor]m_sf, "cargo build --release", "cbr");
+    var[mut] q_ok: bol = false;
+    when (qm) {
+        on(mr) {
+            q_ok = opt_int_val(qs, -1) == mr.score
+            and opt_int_val(ms, -2) == mr.score
+            and libfuzz::quality_rank(mr.quality) == 2
+            and .len(mr.byte_spans) == 3;
+        }
+        * {}
+    };
+    var qs_path: opt[int] = libfuzz::quick_score_with("dir/main.fol", "main", libfuzz::config_path());
+    var qs_dir: opt[int] = libfuzz::quick_score_with("main/dir.fol", "main", libfuzz::config_path());
+    bad = bad + expect_true(
+        "quick_score/quick_match and quick_score_with match Matcher with Acronym quality and Path scheme",
+        q_ok and opt_int_val(qs_path, -1) > opt_int_val(qs_dir, 999999)
+    );
+
+    return bad;
+};

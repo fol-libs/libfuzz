@@ -1,0 +1,190 @@
+// Tests for M4: piece matching, 6-level Quality classifier, 4-tier escalation, MatchPreset, and leftover penalty.
+
+fun[] tier_is_none(t: libfuzz::EscalationTier): bol = {
+    when (t) { is(libfuzz::EscalationTier::None) { return true; } * { return false; } };
+};
+
+fun[] tier_is_exact(t: libfuzz::EscalationTier): bol = {
+    when (t) { is(libfuzz::EscalationTier::Exact) { return true; } * { return false; } };
+};
+
+fun[] tier_is_casefold(t: libfuzz::EscalationTier): bol = {
+    when (t) { is(libfuzz::EscalationTier::CaseFold) { return true; } * { return false; } };
+};
+
+fun[] tier_is_piece(t: libfuzz::EscalationTier): bol = {
+    when (t) { is(libfuzz::EscalationTier::Piece) { return true; } * { return false; } };
+};
+
+fun[] tier_is_fuzzy(t: libfuzz::EscalationTier): bol = {
+    when (t) { is(libfuzz::EscalationTier::Fuzzy) { return true; } * { return false; } };
+};
+
+pro[] run_escalate_tests(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Exact and Unicode case-folded prefix helpers.
+    bad = bad + expect_true(
+        "starts_with_exact and starts_with_ignore_case (ASCII + Unicode)",
+        libfuzz::starts_with_exact("cargo-build", "cargo")
+        and not libfuzz::starts_with_exact("Cargo-build", "cargo")
+        and libfuzz::starts_with_ignore_case("Cargo-build", "cargo")
+        and libfuzz::starts_with_ignore_case("Éclair", "écl")
+        and not libfuzz::starts_with_ignore_case("foo", "foobar")
+    );
+
+    // 2. Piece matching and piece highlight spans (ASCII + Unicode).
+    bad = bad + expect_true(
+        "piece_match matches f-b, d-c, /u/s/b, s/m.f and rejects separator-free stem",
+        libfuzz::piece_match("foo-bar", "f-b")
+        and libfuzz::piece_match("docker-compose", "d-c")
+        and libfuzz::piece_match("/usr/share/bin", "/u/s/b")
+        and libfuzz::piece_match("src/matcher.fol", "s/m.f")
+        and not libfuzz::piece_match("foo-bar", "foo")
+        and not libfuzz::piece_match("foo", "f-b")
+    );
+    var psp_opt: opt[vec[libfuzz::MatchSpan]] = libfuzz::piece_match_spans("src/matcher.fol", "s/m.f");
+    var[mut] psp_ok: bol = false;
+    when (psp_opt) {
+        on(sp) {
+            psp_ok = .len(sp) == 3
+            and sp[0].byte_start == 0 and sp[0].byte_end == 1
+            and sp[1].byte_start == 4 and sp[1].byte_end == 5
+            and sp[2].byte_start == 12 and sp[2].byte_end == 13;
+        }
+        * {}
+    };
+    var psp_uni_opt: opt[vec[libfuzz::MatchSpan]] = libfuzz::piece_match_spans("Éclair-Über", "é-ü");
+    var[mut] psp_uni_ok: bol = false;
+    when (psp_uni_opt) {
+        on(sp) {
+            psp_uni_ok = .len(sp) == 2
+            and sp[0].byte_start == 0 and sp[0].byte_end == 2
+            and sp[1].byte_start == 8 and sp[1].byte_end == 10;
+        }
+        * {}
+    };
+    bad = bad + expect_true("piece_match_spans returns exact ASCII and Unicode byte spans", psp_ok and psp_uni_ok);
+
+    // 3. 6-level Quality classification & flag-dash-transparent acronyms.
+    bad = bad + expect_true(
+        "classify_quality all 6 tiers + flag-dash acronyms + 1-char WordPrefix",
+        libfuzz::quality_rank(libfuzz::classify_quality("cargo", "cargo")) == 0
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo-build", "cargo")) == 1
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo build --release", "cbr")) == 2
+        and libfuzz::quality_rank(libfuzz::classify_quality("git commit --amend", "gca")) == 2
+        and libfuzz::quality_rank(libfuzz::classify_quality("git checkout origin", "gio")) == 5
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo run --example", "example")) == 3
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo run", "r")) == 3
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo", "argo")) == 4
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo", "cgo")) == 5
+        and libfuzz::quality_rank(libfuzz::classify_quality("cargo", "")) == 5
+    );
+
+    // 4. MatchPreset string/cycle helpers.
+    var[mut] preset_ok: bol = libfuzz::preset_name(libfuzz::MatchPreset::Off) == "off"
+    and libfuzz::preset_name(libfuzz::preset_next(libfuzz::MatchPreset::Off)) == "tight"
+    and libfuzz::preset_name(libfuzz::preset_next(libfuzz::MatchPreset::Tight)) == "smart"
+    and libfuzz::preset_name(libfuzz::preset_next(libfuzz::MatchPreset::Smart)) == "loose"
+    and libfuzz::preset_name(libfuzz::preset_next(libfuzz::MatchPreset::Loose)) == "off";
+    when (libfuzz::preset_from_str("SMART")) {
+        on(p) {
+            if (libfuzz::preset_name(p) != "smart") { preset_ok = false; };
+        }
+        * { preset_ok = false; }
+    };
+    when (libfuzz::preset_from_str("bogus")) {
+        on(_p) { preset_ok = false; }
+        * {}
+    };
+    bad = bad + expect_true("preset_from_str, preset_name, preset_next", preset_ok);
+
+    // 5. 4-tier first-non-empty-wins escalation.
+    var[mut] m: libfuzz::Matcher = libfuzz::matcher_default();
+    var items: vec[str] = {
+        "cargo-nextest-runner",
+        "cargo",
+        "Cargo-Watch",
+        "docker-compose",
+        "git checkout",
+        "src/lib.fol",
+    };
+
+    var e1: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "cargo", [bor]items, libfuzz::MatchPreset::Smart, false, true
+    );
+    bad = bad + expect_true(
+        "escalate Tier 1 Exact suppresses CaseFold/Fuzzy and ranks exact 'cargo' first",
+        tier_is_exact(e1.tier)
+        and .len(e1.items) == 2
+        and e1.items[0].index == 1
+        and e1.items[1].index == 0
+        and .len(e1.items[0].spans) == 1
+        and e1.items[0].spans[0].byte_start == 0 and e1.items[0].spans[0].byte_end == 5
+    );
+
+    var e1_cs: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "cargo-w", [bor]items, libfuzz::MatchPreset::Smart, true, false
+    );
+    bad = bad + expect_true(
+        "escalate case_sensitive = true stops after empty Exact pass",
+        tier_is_none(e1_cs.tier) and .len(e1_cs.items) == 0
+    );
+
+    var e2: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "cargo-w", [bor]items, libfuzz::MatchPreset::Smart, false, true
+    );
+    bad = bad + expect_true(
+        "escalate Tier 2 CaseFold matches Cargo-Watch",
+        tier_is_casefold(e2.tier)
+        and .len(e2.items) == 1
+        and e2.items[0].index == 2
+        and .len(e2.items[0].spans) == 1
+        and e2.items[0].spans[0].byte_end == 7
+    );
+
+    var e3: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "d-c", [bor]items, libfuzz::MatchPreset::Smart, false, true
+    );
+    bad = bad + expect_true(
+        "escalate Tier 3 Piece matches docker-compose with 2 piece spans",
+        tier_is_piece(e3.tier)
+        and .len(e3.items) == 1
+        and e3.items[0].index == 3
+        and .len(e3.items[0].spans) == 2
+    );
+
+    var e4_smart: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "gco", [bor]items, libfuzz::MatchPreset::Smart, false, true
+    );
+    var e4_off: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "gco", [bor]items, libfuzz::MatchPreset::Off, false, true
+    );
+    var e4_tight_rej: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "gco", [bor]items, libfuzz::MatchPreset::Tight, false, true
+    );
+    var e4_tight_ok: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "check", [bor]items, libfuzz::MatchPreset::Tight, false, true
+    );
+    var e4_loose: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "GCO", [bor]items, libfuzz::MatchPreset::Loose, false, false
+    );
+    bad = bad + expect_true(
+        "escalate Tier 4 respects Smart, Off, Tight, and Loose presets",
+        tier_is_fuzzy(e4_smart.tier) and .len(e4_smart.items) == 1 and e4_smart.items[0].index == 4
+        and tier_is_none(e4_off.tier) and .len(e4_off.items) == 0
+        and tier_is_none(e4_tight_rej.tier) and .len(e4_tight_rej.items) == 0
+        and tier_is_fuzzy(e4_tight_ok.tier) and .len(e4_tight_ok.items) == 1 and e4_tight_ok.items[0].index == 4
+        and tier_is_fuzzy(e4_loose.tier) and .len(e4_loose.items) == 1 and e4_loose.items[0].index == 4
+    );
+
+    // 6. Leftover-tail tie-breaker in Matcher ("cargo" strictly beats "cargo-nextest-runner").
+    var s_short: opt[int] = libfuzz::matcher_score_str([mut, bor]m, "cargo", "cargo");
+    var s_long: opt[int] = libfuzz::matcher_score_str([mut, bor]m, "cargo-nextest-runner", "cargo");
+    bad = bad + expect_true(
+        "leftover-tail tie-breaker: 'cargo' strictly beats 'cargo-nextest-runner' for 'cargo'",
+        opt_int_val(s_short, -999999) > opt_int_val(s_long, 999999)
+    );
+
+    return bad;
+};

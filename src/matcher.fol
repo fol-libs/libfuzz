@@ -725,22 +725,16 @@ pro[exp] matcher_score_str(m[mut, bor]: Matcher, haystack: str, needle: str): op
     };
 };
 
-// Coarse quality helper for matched char indices against prepared haystack.
-fun infer_match_quality(hay_len: int, indices[bor]: vec[int]): Quality = {
-    var nlen: int = .len(indices);
-    if (nlen <= 0) { return Quality::Scattered; };
-    var first: int = indices[0];
-    var last: int = indices[nlen - 1];
-    if (first == 0 and last == hay_len - 1 and nlen == hay_len) {
-        return Quality::Exact;
+// Fold a codepoint vector to case-insensitive scalars.
+fun fold_cps_ci(cps[bor]: vec[u32]): vec[u32] = {
+    var n: int = .len(cps);
+    var[mut] out: vec[u32] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        out.push(fold_cp_unicode(cps[i], true));
+        i = i + 1;
     };
-    if (first == 0 and last == nlen - 1) {
-        return Quality::Prefix;
-    };
-    if (last - first + 1 == nlen) {
-        return Quality::Substring;
-    };
-    return Quality::Scattered;
+    return out;
 };
 
 // Match a single literal needle against haystack returning score, quality, char indices, and UTF-8 byte spans.
@@ -775,7 +769,13 @@ pro[exp] matcher_match_str(m[mut, bor]: Matcher, haystack: str, needle: str): op
                 i = i + 1;
             };
             var spans: vec[MatchSpan] = matcher_indices_to_spans([bor]m, [bor]idxs);
-            var qual: Quality = infer_match_quality(.len(m.hay_cps_ci), [bor]idxs);
+            var[mut] qual: Quality = Quality::Scattered;
+            if (atom.ignore_case) {
+                qual = classify_quality_cps([bor]m.hay_cps_ci, [bor]atom.norm_cps);
+            } else {
+                var wanted_ci: vec[u32] = fold_cps_ci([bor]atom.norm_cps);
+                qual = classify_quality_cps([bor]m.hay_cps_ci, [bor]wanted_ci);
+            };
             return {
                 score = final_sc,
                 quality = qual,

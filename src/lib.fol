@@ -2,3 +2,25 @@
 
 use std: pkg = {"std"};
 use libunic: pkg = {"libunic"};
+
+// One-shot fuzzy score using a specific FuzzConfig.
+pro[exp] quick_score_with(haystack: str, needle: str, cfg: FuzzConfig): opt[int] = {
+    var[mut] m: Matcher = matcher_new(cfg);
+    return matcher_score_str([mut, bor]m, haystack, needle);
+};
+
+// One-shot fuzzy score using config_default().
+pro[exp] quick_score(haystack: str, needle: str): opt[int] = {
+    return quick_score_with(haystack, needle, config_default());
+};
+
+// One-shot fuzzy match with highlight spans using a specific FuzzConfig.
+pro[exp] quick_match_with(haystack: str, needle: str, cfg: FuzzConfig): opt[MatchResult] = {
+    var[mut] m: Matcher = matcher_new(cfg);
+    return matcher_match_str([mut, bor]m, haystack, needle);
+};
+
+// One-shot fuzzy match with highlight spans using config_default().
+pro[exp] quick_match(haystack: str, needle: str): opt[MatchResult] = {
+    return quick_match_with(haystack, needle, config_default());
+};

@@ -18,6 +18,8 @@ pro[] main(): int = {
     bad = bad + run_sw_tests();
     bad = bad + run_unicode_spans_tests();
     bad = bad + run_query_tests();
+    bad = bad + run_escalate_tests();
+    bad = bad + run_rank_tests();
 
     var _f: str = std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
     return bad;
