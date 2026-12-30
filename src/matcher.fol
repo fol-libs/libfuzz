@@ -73,38 +73,40 @@ pro[exp] matcher_prepare_haystack(m[mut, bor]: Matcher, haystack: str): non = {
     m.hay_is_ascii = true;
     m.hay_last_sep = -1;
 
-    var raw: vec[u8] = .str_bytes(haystack);
-    var n: int = .len(raw);
+    var n: int = .len(haystack);
     var norm_diac: bol = m.cfg.normalize_diacritics;
     var scheme: MatchScheme = m.cfg.scheme;
     var[mut] max_h: int = m.cfg.max_haystack_len;
     if (max_h <= 0) { max_h = DEFAULT_MAX_HAYSTACK_LEN; };
 
+    var[mut] asc_lim: int = n;
+    if (asc_lim > max_h) { asc_lim = max_h; };
     var[mut] pos: int = 0;
-    while (pos < n and .len(m.hay_cps_ci) < max_h) {
-        var b: u8 = raw[pos];
-        var bi: int = .widen(b);
+    while (pos < asc_lim) {
+        var bi: int = .str_byte(haystack, pos);
         if (bi >= 128) {
             m.hay_is_ascii = false;
             break;
         };
         var cp: u32 = libunic::scalar::to_u32(bi);
         m.hay_cps_cs.push(cp);
-        m.hay_cps_ci.push(fold_cp_ascii(cp, true));
+        var[mut] ci_b: int = bi;
+        if (ci_b >= 65 and ci_b <= 90) { ci_b = ci_b + 32; };
+        m.hay_cps_ci.push(libunic::scalar::to_u32(ci_b));
         m.hay_byte_starts.push(pos);
         m.hay_byte_ends.push(pos + 1);
-        m.hay_classes.push(classify_ascii(b));
+        m.hay_classes.push(classify_ascii(.narrow(bi) || 0));
         pos = pos + 1;
     };
 
     if (pos < n and m.hay_is_ascii) {
-        var next_b: int = .widen(raw[pos]);
-        if (next_b >= 128) {
+        if (.str_byte(haystack, pos) >= 128) {
             m.hay_is_ascii = false;
         };
     };
 
     if (not m.hay_is_ascii) {
+        var raw: vec[u8] = .str_bytes(haystack);
         while (pos < n) {
             var b0: u8 = raw[pos];
             var bi0: int = .widen(b0);
@@ -450,6 +452,69 @@ fun make_single_atom(raw: str, kind: AtomKind, negated: bol, cfg: FuzzConfig): A
     };
 };
 
+// Zero-alloc ASCII raw-byte prefilter for a single positive Atom; returns true on any non-ASCII byte.
+fun raw_atom_ascii_possible(haystack: str, max_h: int, atom[bor]: Atom): bol = {
+    if (not atom.is_ascii) {
+        return true;
+    };
+    var nlen: int = .len(atom.norm_cps);
+    if (nlen <= 0) {
+        return true;
+    };
+    var[mut] lim: int = .len(haystack);
+    if (max_h > 0 and lim > max_h) {
+        lim = max_h;
+    };
+    if (lim < nlen) {
+        return false;
+    };
+    var ic: bol = atom.ignore_case;
+    when (atom.kind) {
+        is(AtomKind::Prefix) {
+            var[mut] i: int = 0;
+            while (i < nlen) {
+                var[mut] b: int = .str_byte(haystack, i);
+                if (b >= 128) { return true; };
+                if (ic and b >= 65 and b <= 90) { b = b + 32; };
+                if (b != libunic::scalar::from_u32(atom.norm_cps[i])) { return false; };
+                i = i + 1;
+            };
+            return true;
+        }
+        is(AtomKind::Exact) {
+            var[mut] i: int = 0;
+            while (i < nlen) {
+                var[mut] b: int = .str_byte(haystack, i);
+                if (b >= 128) { return true; };
+                if (ic and b >= 65 and b <= 90) { b = b + 32; };
+                if (b != libunic::scalar::from_u32(atom.norm_cps[i])) { return false; };
+                i = i + 1;
+            };
+            if (lim > nlen and .str_byte(haystack, nlen) < 128) {
+                return false;
+            };
+            return true;
+        }
+        * {
+            var[mut] ni: int = 0;
+            var[mut] target: int = libunic::scalar::from_u32(atom.norm_cps[0]);
+            var[mut] pos: int = 0;
+            while (pos < lim) {
+                var[mut] b: int = .str_byte(haystack, pos);
+                if (b >= 128) { return true; };
+                if (ic and b >= 65 and b <= 90) { b = b + 32; };
+                if (b == target) {
+                    ni = ni + 1;
+                    if (ni == nlen) { return true; };
+                    target = libunic::scalar::from_u32(atom.norm_cps[ni]);
+                };
+                pos = pos + 1;
+            };
+            return false;
+        }
+    };
+};
+
 // Score a single literal needle against haystack using Fuzzy matching.
 pro[exp] matcher_score_str(m[mut, bor]: Matcher, haystack: str, needle: str): opt[int] = {
     if (.len(needle) == 0) {
@@ -459,6 +524,9 @@ pro[exp] matcher_score_str(m[mut, bor]: Matcher, haystack: str, needle: str): op
     var atom: Atom = make_single_atom(needle, AtomKind::Fuzzy, false, cfg);
     if (.len(atom.norm_cps) == 0) {
         return 0;
+    };
+    if (not raw_atom_ascii_possible(haystack, cfg.max_haystack_len, [bor]atom)) {
+        return nil;
     };
     matcher_prepare_haystack(m, haystack);
     var res: opt[int] = matcher_eval_atom(m, [bor]atom, false);
@@ -501,6 +569,9 @@ pro[exp] matcher_match_str(m[mut, bor]: Matcher, haystack: str, needle: str): op
             char_indices = {},
             byte_spans = {},
         };
+    };
+    if (not raw_atom_ascii_possible(haystack, cfg.max_haystack_len, [bor]atom)) {
+        return nil;
     };
     matcher_prepare_haystack(m, haystack);
     var res: opt[int] = matcher_eval_atom(m, [bor]atom, true);

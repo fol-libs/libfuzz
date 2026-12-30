@@ -320,6 +320,33 @@ fun classify_query_quality(
     return classify_quality_cps(hay_ci, multi_ci);
 };
 
+// Zero-alloc ASCII raw-byte prefilter across all purely-positive Query clauses.
+fun raw_query_ascii_possible(haystack: str, max_h: int, q[bor]: Query): bol = {
+    var cn: int = .len(q.clauses);
+    var[mut] ci: int = 0;
+    while (ci < cn) {
+        var an: int = .len(q.clauses[ci].atoms);
+        var[mut] clause_ok: bol = false;
+        var[mut] ai: int = 0;
+        while (ai < an) {
+            if (q.clauses[ci].atoms[ai].negated) {
+                clause_ok = true;
+                break;
+            };
+            if (raw_atom_ascii_possible(haystack, max_h, [bor]q.clauses[ci].atoms[ai])) {
+                clause_ok = true;
+                break;
+            };
+            ai = ai + 1;
+        };
+        if (not clause_ok) {
+            return false;
+        };
+        ci = ci + 1;
+    };
+    return true;
+};
+
 // Evaluate score and 6-level Quality for haystack against Query without running DP traceback.
 pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[ScoreQuality] = {
     if (q.disabled) {
@@ -327,6 +354,9 @@ pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Que
     };
     if (q.empty) {
         return { score = 0, quality = Quality::Scattered };
+    };
+    if (not raw_query_ascii_possible(haystack, m.cfg.max_haystack_len, q)) {
+        return nil;
     };
     matcher_prepare_haystack(m, haystack);
     var cfg: FuzzConfig = m.cfg;
@@ -414,6 +444,9 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
             char_indices = {},
             byte_spans = {},
         };
+    };
+    if (not raw_query_ascii_possible(haystack, m.cfg.max_haystack_len, q)) {
+        return nil;
     };
     matcher_prepare_haystack(m, haystack);
     m.merged_indices.clear();
