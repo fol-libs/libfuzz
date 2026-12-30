@@ -244,5 +244,100 @@ pro[] run_query_tests(): int = {
     };
     bad = bad + expect_true("matcher_score_str matches matcher_match_str", str_ok);
 
+    // 15. P0-4: a | !b scores 0 with empty spans when !b wins, positive + spans when a wins; OR length symmetry.
+    var q_or_neg: libfuzz::Query = libfuzz::parse_query("foo | !bar", m.cfg);
+    var res_neg_win: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]m, "completely_unrelated_long_item", [bor]q_or_neg);
+    var res_pos_win: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]m, "foo_bar", [bor]q_or_neg);
+    var[mut] or_neg_ok: bol = false;
+    when (res_neg_win) {
+        on(mr1) {
+            when (res_pos_win) {
+                on(mr2) {
+                    or_neg_ok = mr1.score == 0 and .len(mr1.byte_spans) == 0
+                    and mr2.score > 0 and .len(mr2.byte_spans) == 1;
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    var q_sym_a: libfuzz::Query = libfuzz::parse_query("a | long_exact_match", m.cfg);
+    var q_sym_b: libfuzz::Query = libfuzz::parse_query("long_exact_match | a", m.cfg);
+    var sc_sym_a: opt[int] = libfuzz::matcher_score_query([mut, bor]m, "long_exact_match", [bor]q_sym_a);
+    var sc_sym_b: opt[int] = libfuzz::matcher_score_query([mut, bor]m, "long_exact_match", [bor]q_sym_b);
+    bad = bad + expect_true(
+        "OR with negation (foo | !bar) and unequal-length OR symmetry",
+        or_neg_ok and opt_int_is_some(sc_sym_a) and opt_int_val(sc_sym_a, -1) == opt_int_val(sc_sym_b, -2)
+    );
+
+    // 16. Negated exact (!^exact$), escaped literal backslash (\\), and unspaced pipe (a|b).
+    var q_neg_ex: libfuzz::Query = libfuzz::parse_query("!^exact$", m.cfg);
+    var q_esc_bs: libfuzz::Query = libfuzz::parse_query("\\\\foo", m.cfg);
+    var q_lit_pipe: libfuzz::Query = libfuzz::parse_query("a|b", m.cfg);
+    bad = bad + expect_true(
+        "negated exact !^exact$, escaped backslash \\\\, and unspaced literal pipe a|b",
+        not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "exact", [bor]q_neg_ex))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "exact_more", [bor]q_neg_ex))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "dir\\foo", [bor]q_esc_bs))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "dir/foo", [bor]q_esc_bs))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "x a|b y", [bor]q_lit_pipe))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "only a", [bor]q_lit_pipe))
+    );
+
+    // 17. Direct parse_query_preset across all 4 presets (Off, Tight, Smart, Loose) with config_default().
+    var def_cfg: libfuzz::FuzzConfig = libfuzz::config_default();
+    var qp_off_empty: libfuzz::Query = libfuzz::parse_query_preset("", libfuzz::MatchPreset::Off, def_cfg);
+    var qp_off_word: libfuzz::Query = libfuzz::parse_query_preset("foo", libfuzz::MatchPreset::Off, def_cfg);
+    var qp_tight: libfuzz::Query = libfuzz::parse_query_preset("gco", libfuzz::MatchPreset::Tight, def_cfg);
+    var qp_smart: libfuzz::Query = libfuzz::parse_query_preset("GCO", libfuzz::MatchPreset::Smart, def_cfg);
+    var qp_loose: libfuzz::Query = libfuzz::parse_query_preset("GCO", libfuzz::MatchPreset::Loose, def_cfg);
+    bad = bad + expect_true(
+        "parse_query_preset Off disables even empty query; Loose ignores case; Smart/Tight enforce mode",
+        qp_off_empty.disabled and qp_off_word.disabled
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "anything", [bor]qp_off_empty))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "foo", [bor]qp_off_word))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git checkout", [bor]qp_tight))
+        and not opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git checkout", [bor]qp_smart))
+        and opt_int_is_some(libfuzz::matcher_score_query([mut, bor]m, "git checkout", [bor]qp_loose))
+    );
+
+    // 18. Multi-atom normalized Quality classification & QualityFirst ranking.
+    var multi_qs: vec[str] = { "^cargo test", "'cargo 'test", "cargo test !foo", "cargo   test" };
+    var[mut] mq_ok: bol = true;
+    var[mut] mqi: int = 0;
+    while (mqi < .len(multi_qs) and mq_ok) {
+        var qm_cur: libfuzz::Query = libfuzz::parse_query(multi_qs[mqi], def_cfg);
+        var r_ex: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]m, "cargo test", [bor]qm_cur);
+        var r_pr: opt[libfuzz::MatchResult] = libfuzz::matcher_match_query([mut, bor]m, "cargo test --release", [bor]qm_cur);
+        when (r_ex) {
+            on(mr_ex) {
+                if (libfuzz::quality_rank(mr_ex.quality) != 0) { mq_ok = false; };
+            }
+            * { mq_ok = false; }
+        };
+        when (r_pr) {
+            on(mr_pr) {
+                if (libfuzz::quality_rank(mr_pr.quality) != 1) { mq_ok = false; };
+            }
+            * { mq_ok = false; }
+        };
+        mqi = mqi + 1;
+    };
+    var[mut] m_hist: libfuzz::Matcher = libfuzz::matcher_new(libfuzz::config_history());
+    var mq_items: vec[str] = { "cargo_other_test_helper", "cargo test --release", "cargo test" };
+    var mq_offsets: vec[int] = { 500, 0, 0 };
+    var q_mq: libfuzz::Query = libfuzz::parse_query("^cargo test !foo", m_hist.cfg);
+    var mq_ranked: vec[libfuzz::RankedItem] = libfuzz::rank_top_k_with_offsets(
+        [mut, bor]m_hist, [bor]q_mq, [bor]mq_items, [bor]mq_offsets, 3, true
+    );
+    bad = bad + expect_true(
+        "multi-atom operator queries classify Exact/Prefix accurately and rank properly under QualityFirst",
+        mq_ok
+        and .len(mq_ranked) == 3
+        and mq_ranked[0].index == 2
+        and mq_ranked[1].index == 1
+        and mq_ranked[2].index == 0
+    );
+
     return bad;
 };

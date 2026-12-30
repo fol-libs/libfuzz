@@ -129,7 +129,7 @@ fun prefix_byte_end_folded(
         };
     };
     if (pc == c_start) {
-        return c_start;
+        return nil;
     };
     return extend_combining_marks_in(cand_raw, pc, c_end);
 };

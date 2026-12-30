@@ -186,5 +186,70 @@ pro[] run_escalate_tests(): int = {
         opt_int_val(s_short, -999999) > opt_int_val(s_long, 999999)
     );
 
+    // 7. piece_match edge separators and preset_from_str oslo aliases.
+    bad = bad + expect_true(
+        "piece_match edge separators ('-', '/', 'foo-', '/u/s/b' vs 'usr/share/bin')",
+        libfuzz::piece_match("a-b", "-")
+        and libfuzz::piece_match("/usr", "/")
+        and libfuzz::piece_match("foobar-baz", "foo-")
+        and not libfuzz::piece_match("foobar", "foo-")
+        and not libfuzz::piece_match("usr/share/bin", "/u/s/b")
+    );
+    var[mut] alias_ok: bol = true;
+    when (libfuzz::preset_from_str("false")) { on(p) { if (libfuzz::preset_name(p) != "off") { alias_ok = false; }; } * { alias_ok = false; } };
+    when (libfuzz::preset_from_str("NONE")) { on(p) { if (libfuzz::preset_name(p) != "off") { alias_ok = false; }; } * { alias_ok = false; } };
+    when (libfuzz::preset_from_str("true")) { on(p) { if (libfuzz::preset_name(p) != "smart") { alias_ok = false; }; } * { alias_ok = false; } };
+    when (libfuzz::preset_from_str("ON")) { on(p) { if (libfuzz::preset_name(p) != "smart") { alias_ok = false; }; } * { alias_ok = false; } };
+    bad = bad + expect_true("preset_from_str supports oslo aliases false/none/true/on", alias_ok);
+
+    // 8. NFD/NFC escalate_items Tiers 1, 2, 3 preserve combining marks and round-trip segments cleanly.
+    var nfd_bar: str = "café-bar";
+    var nfd_piece_bar: str = "caféx-bar";
+    var nfd_items: vec[str] = { nfd_bar };
+    var nfd_piece_items: vec[str] = { nfd_piece_bar };
+    var es_t1: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "cafe", [bor]nfd_items, libfuzz::MatchPreset::Smart, false, true
+    );
+    var es_t2: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "café", [bor]nfd_items, libfuzz::MatchPreset::Smart, false, true
+    );
+    var es_t3_a: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "cafe-b", [bor]nfd_piece_items, libfuzz::MatchPreset::Smart, false, true
+    );
+    var es_t3_b: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "café-b", [bor]nfd_piece_items, libfuzz::MatchPreset::Smart, false, true
+    );
+    var seg_t1: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(nfd_bar, [bor]es_t1.items[0].spans);
+    var seg_t2: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(nfd_bar, [bor]es_t2.items[0].spans);
+    var seg_t3: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(nfd_piece_bar, [bor]es_t3_b.items[0].spans);
+    var mark_only_res: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "́", [bor]nfd_items, libfuzz::MatchPreset::Off, false, true
+    );
+    bad = bad + expect_true(
+        "escalate_items Tiers 1/2/3 keep NFD combining marks intact and reject mark-only stem",
+        tier_is_exact(es_t1.tier)
+        and .len(es_t1.items) == 1 and es_t1.items[0].spans[0].byte_end == 6
+        and concat_segments([bor]seg_t1) == nfd_bar
+        and tier_is_casefold(es_t2.tier)
+        and .len(es_t2.items) == 1 and es_t2.items[0].spans[0].byte_end == 6
+        and concat_segments([bor]seg_t2) == nfd_bar
+        and tier_is_piece(es_t3_a.tier) and .len(es_t3_a.items) == 1 and es_t3_a.items[0].spans[0].byte_end == 6
+        and tier_is_piece(es_t3_b.tier) and .len(es_t3_b.items) == 1 and es_t3_b.items[0].spans[0].byte_end == 6
+        and concat_segments([bor]seg_t3) == nfd_piece_bar
+        and tier_is_none(mark_only_res.tier)
+    );
+
+    // 9. CJK char-count leftover_penalty consistency in escalate_items Tiers 1-3.
+    var cjk_pair: vec[str] = { "a東京タワー", "a12345" };
+    var es_cjk: libfuzz::EscalationResult = libfuzz::escalate_items(
+        [mut, bor]m, "a", [bor]cjk_pair, libfuzz::MatchPreset::Smart, false, false
+    );
+    bad = bad + expect_true(
+        "escalate_items Tier 1 scores equal-char-length CJK and ASCII equally (char-count leftover penalty)",
+        tier_is_exact(es_cjk.tier)
+        and .len(es_cjk.items) == 2
+        and es_cjk.items[0].score == es_cjk.items[1].score
+    );
+
     return bad;
 };

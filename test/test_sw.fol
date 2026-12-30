@@ -277,5 +277,84 @@ pro[] run_sw_tests(): int = {
     };
     bad = bad + expect_true("sw_score_only == sw_score_and_indices == recomputed score across all cases", all_eq);
 
+    // 11. Public sw_score_only / sw_score_and_indices invalid bounds validation returns SCORE_NEG_INF safely.
+    var h_v: vec[u32] = test_ascii_needle("abcde");
+    var n_v: vec[u32] = test_ascii_needle("ac");
+    var short_bon: vec[int] = { 10, 0 };
+    var full_bon: vec[int] = { 10, 0, 0, 0, 0 };
+    var ok_b: libfuzz::WindowBounds = { matched = true, first_idx = 0, last_idx = 4 };
+    var oob_b: libfuzz::WindowBounds = { matched = true, first_idx = 0, last_idx = 99 };
+    var short_fp: vec[int] = { 0 };
+    var bad_mono_fp: vec[int] = { 2, 1 };
+    var ok_fp: vec[int] = { 0, 2 };
+    var ok_lp: vec[int] = { 0, 2 };
+    var[mut] pm: vec[int] = {};
+    var[mut] cm: vec[int] = {};
+    var[mut] pd: vec[int] = {};
+    var[mut] cd: vec[int] = {};
+    var[mut] pc: vec[int] = {};
+    var[mut] cc: vec[int] = {};
+    var[mut] tr: vec[u8] = {};
+    var[mut] out_v: vec[int] = {};
+    var inv1: int = libfuzz::sw_score_only(
+        [bor]h_v, [bor]short_bon, [bor]n_v, ok_b, [bor]ok_fp, [bor]ok_lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc
+    );
+    var inv2: int = libfuzz::sw_score_and_indices(
+        [bor]h_v, [bor]full_bon, [bor]n_v, ok_b, [bor]short_fp, [bor]ok_lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc,
+        [mut, bor]tr, [mut, bor]out_v
+    );
+    var inv3: int = libfuzz::sw_score_only(
+        [bor]h_v, [bor]full_bon, [bor]n_v, oob_b, [bor]ok_fp, [bor]ok_lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc
+    );
+    var inv4: int = libfuzz::sw_score_and_indices(
+        [bor]h_v, [bor]full_bon, [bor]n_v, ok_b, [bor]bad_mono_fp, [bor]ok_lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc,
+        [mut, bor]tr, [mut, bor]out_v
+    );
+    bad = bad + expect_true(
+        "sw_score_only/sw_score_and_indices safely reject invalid bounds/bonuses/monotonicity",
+        inv1 == libfuzz::SCORE_NEG_INF
+        and inv2 == libfuzz::SCORE_NEG_INF
+        and inv3 == libfuzz::SCORE_NEG_INF
+        and inv4 == libfuzz::SCORE_NEG_INF
+        and .len(out_v) == 0
+    );
+
+    // 12. Matcher wide-gap match (negative score still matches) and max_dp_cells fallback via Matcher.
+    var wide_hay: str = "a" + std::strn::repeat("x", 120) + "b";
+    var[mut] m_wide: libfuzz::Matcher = libfuzz::matcher_default();
+    var r_wide: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]m_wide, wide_hay, "ab");
+    var[mut] wide_ok: bol = false;
+    when (r_wide) {
+        on(mr) {
+            wide_ok = mr.score < 0 and .len(mr.byte_spans) == 2
+            and mr.byte_spans[0].byte_start == 0 and mr.byte_spans[1].byte_start == 121;
+        }
+        * {}
+    };
+    var[mut] m_dos: libfuzz::Matcher = libfuzz::matcher_new(cfg_dos);
+    var r_dos: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]m_dos, "cargo run --example --release", "cre");
+    var[mut] dos_m_ok: bol = false;
+    when (r_dos) {
+        on(mr) {
+            dos_m_ok = mr.score > 0 and .len(mr.byte_spans) == 3;
+        }
+        * {}
+    };
+    bad = bad + expect_true("Matcher matches wide-gap negative-score strings and max_dp_cells fallback", wide_ok and dos_m_ok);
+
+    // 13. MatchScheme::Path trailing slash does not receive basename +1 tie-break bias.
+    var[mut] m_path: libfuzz::Matcher = libfuzz::matcher_new(cfg_path);
+    libfuzz::matcher_prepare_haystack([mut, bor]m_path, "/foo/");
+    bad = bad + expect_true(
+        "MatchScheme::Path trailing slash in '/foo/' has bonus 0 (no basename +1 bias)",
+        .len(m_path.hay_bonuses) == 5
+        and m_path.hay_bonuses[1] == libfuzz::BONUS_PATH_DELIMITER + libfuzz::BONUS_PATH_FILENAME
+        and m_path.hay_bonuses[4] == 0
+    );
+
     return bad;
 };

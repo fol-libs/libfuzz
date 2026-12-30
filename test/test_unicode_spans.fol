@@ -242,5 +242,71 @@ pro[] run_unicode_spans_tests(): int = {
         and .len(seg_clamp) == 1 and seg_clamp[0].matched and seg_clamp[0].text == "café"
     );
 
+    // 9. Multi-base canonical decomposition (Bengali U+09CB 'ো') self-matches identically across haystack & needle.
+    var[mut] mu: libfuzz::Matcher = libfuzz::matcher_default();
+    var bengali: str = "কো";
+    var ben_res: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]mu, bengali, bengali);
+    var[mut] ben_ok: bol = false;
+    when (ben_res) {
+        on(mr) {
+            ben_ok = libfuzz::quality_rank(mr.quality) == 0
+            and .len(mr.byte_spans) == 1
+            and mr.byte_spans[0].byte_start == 0
+            and mr.byte_spans[0].byte_end == .len(bengali);
+        }
+        * {}
+    };
+    bad = bad + expect_true("multi-base canonical decomposition U+09CB self-matches identically", ben_ok);
+
+    // 10. Gc::Me enclosing mark (U+20DD combining enclosing circle) attaches to base span and matches 'a'.
+    var enc: str = "a⃝b";
+    var enc_res: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]mu, enc, "a");
+    var enc_self: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]mu, enc, "a⃝");
+    var[mut] enc_ok: bol = false;
+    when (enc_res) {
+        on(mr1) {
+            when (enc_self) {
+                on(mr2) {
+                    var seg_enc: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(enc, [bor]mr1.byte_spans);
+                    enc_ok = .len(mr1.byte_spans) == 1
+                    and mr1.byte_spans[0].byte_start == 0
+                    and mr1.byte_spans[0].byte_end == 4
+                    and mr2.byte_spans[0].byte_start == 0
+                    and mr2.byte_spans[0].byte_end == 4
+                    and concat_segments([bor]seg_enc) == enc;
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    bad = bad + expect_true("Gc::Me enclosing mark U+20DD attaches to base span and preserves parity", enc_ok);
+
+    // 11. ASCII truncation right before a trailing combining mark attaches mark onto final char span.
+    var cfg_trunc: libfuzz::FuzzConfig = {
+        case_mode = cfg.case_mode,
+        scheme = cfg.scheme,
+        normalize_diacritics = true,
+        prefer_prefix = cfg.prefer_prefix,
+        leftover_penalty_cap = cfg.leftover_penalty_cap,
+        rank_order = cfg.rank_order,
+        max_haystack_len = 4,
+        max_needle_len = cfg.max_needle_len,
+        max_dp_cells = cfg.max_dp_cells,
+    };
+    var[mut] m_trunc: libfuzz::Matcher = libfuzz::matcher_new(cfg_trunc);
+    var trunc_hay: str = "aaaá";
+    var trunc_res: opt[libfuzz::MatchResult] = libfuzz::matcher_match_str([mut, bor]m_trunc, trunc_hay, "aaaa");
+    var[mut] trunc_ok: bol = false;
+    when (trunc_res) {
+        on(mr) {
+            trunc_ok = .len(mr.byte_spans) == 1
+            and mr.byte_spans[0].byte_start == 0
+            and mr.byte_spans[0].byte_end == .len(trunc_hay);
+        }
+        * {}
+    };
+    bad = bad + expect_true("ASCII truncation at max_haystack_len attaches trailing combining mark", trunc_ok);
+
     return bad;
 };

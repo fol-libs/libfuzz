@@ -168,5 +168,15 @@ pro[] run_rank_tests(): int = {
         q_ok and opt_int_val(qs_path, -1) > opt_int_val(qs_dir, 999999)
     );
 
+    // 7. NaN guards in frecency_score and frecency_bonus.
+    var nan_val: flt = 0.0 / 0.0;
+    var f_nan_age: flt = libfuzz::frecency_score(5, nan_val);
+    var fb_nan_age: int = libfuzz::frecency_bonus(5, nan_val, 10.0);
+    var fb_nan_w: int = libfuzz::frecency_bonus(5, 1.0, nan_val);
+    bad = bad + expect_true(
+        "frecency_score and frecency_bonus handle NaN age_hours and NaN weight safely",
+        f_nan_age == 5.0 and fb_nan_age == 50 and fb_nan_w == 0
+    );
+
     return bad;
 };

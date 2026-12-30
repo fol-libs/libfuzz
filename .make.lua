@@ -42,16 +42,6 @@ local function grouped(n)
   return out
 end
 
-local function linkage(path)
-  local segments = oslo.run{ "readelf", "-l", path, capture = true }
-  if not segments.ok then return nil end
-  local dynamic = oslo.run{ "readelf", "-d", path, capture = true }
-  if (segments.out or ""):find("program interpreter") or (dynamic.out or ""):find("NEEDED") then
-    return "dynamic"
-  end
-  return "static"
-end
-
 local function report(path)
   local stat = oslo.fs.stat(path)
   if not stat then return end
@@ -59,17 +49,10 @@ local function report(path)
 
   print("")
   print(oslo.ui.title(("%s %s   %s"):format(NAME, VERSION, megabytes)))
-  line("binary", path)
+  line("archive", path)
   line("size", megabytes .. dim("   " .. grouped(stat.size) .. " bytes"))
-
-  local kind = linkage(path)
-  if kind == "static" then
-    line("linking", oslo.ui.style("✓ static", { fg = "green" }) ..
-                    dim("   no runtime dependencies"))
-  elseif kind == "dynamic" then
-    line("linking", oslo.ui.style("dynamic", { fg = "yellow" }) ..
-                    dim("   needs a matching libc on the target machine"))
-  end
+  line("linking", oslo.ui.style("✓ static library", { fg = "green" }) ..
+                  dim("   no runtime dependencies"))
   print("")
 end
 
@@ -79,7 +62,7 @@ end
 
 local function fol_sources()
   local cmd = { "find", "build.fol" }
-  for _, dir in ipairs({ "src", "cmd", "examples", "test" }) do
+  for _, dir in ipairs({ "src", "examples", "test" }) do
     if oslo.fs.stat(dir .. "/") then
       cmd[#cmd + 1] = dir
     end
@@ -124,51 +107,6 @@ make.recipe{
   run = function()
     need("git-cliff", "git-cliff is not installed; install it first")
     sh.git("cliff", "-o", "CHANGELOG.md")
-  end,
-}
-
------------------------------------------------------------------- configuration
-
-local function project_root()
-  local top = oslo.run{ "git", "rev-parse", "--show-toplevel", capture = true }
-  local path = top.ok and (top.out or ""):match("^%s*(.-)%s*$") or ""
-  if path ~= "" then return path end
-  return oslo.sys.pwd()
-end
-
-make.recipe{
-  name = "configs",
-  desc = "install config/ into $XDG_CONFIG_HOME/libfuzz",
-  params = { { "--dest", desc = "somewhere other than the config directory" } },
-  run = function(a)
-    local top = project_root()
-    local source = top .. "/config"
-    if not oslo.fs.stat(source .. "/") then
-      print("no config/ in " .. top .. "; nothing to install")
-      return
-    end
-    need("rsync", "rsync is not installed; install it first")
-
-    local dest = a.dest
-    if not dest then
-      local config = os.getenv("XDG_CONFIG_HOME")
-      if not config or config == "" then config = os.getenv("HOME") .. "/.config" end
-      dest = config .. "/" .. NAME
-    end
-    sh.mkdir("-p", dest)
-
-    local synced = 0
-    for _, path in ipairs(oslo.fs.glob(source .. "/*")) do
-      local name = oslo.path.name(path)
-      if oslo.fs.stat(path .. "/") then
-        sh.mkdir("-p", dest .. "/" .. name)
-        sh.rsync("-a", "--delete", path .. "/", dest .. "/" .. name .. "/")
-      else
-        sh.rsync("-a", path, dest .. "/" .. name)
-      end
-      synced = synced + 1
-    end
-    print(("%d entr%s -> %s"):format(synced, synced == 1 and "y" or "ies", dest))
   end,
 }
 

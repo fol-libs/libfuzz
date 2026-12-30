@@ -75,6 +75,16 @@ fun[exp] bonus_for(prev: u8, cur: u8, scheme: MatchScheme): int = {
     return 0;
 };
 
+thm[exp] bonus_for_in_bounds(prev: u8, cur: u8, scheme: MatchScheme):
+0 <= bonus_for(prev, cur, scheme) and bonus_for(prev, cur, scheme) <= 10 = prf {
+    unf bonus_for;
+    cas scheme {
+        is Default -> { lia; };
+        is Path -> { lia; };
+        is History -> { lia; };
+    };
+};
+
 // Report whether text contains any ASCII or Unicode uppercase/titlecase scalar.
 fun[exp] has_uppercase_str(text: str): bol = {
     var raw: vec[u8] = .str_bytes(text);

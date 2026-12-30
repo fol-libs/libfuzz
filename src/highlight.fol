@@ -5,6 +5,12 @@ fun[exp] span_is_valid(sp: MatchSpan, byte_len: int): bol = {
     return sp.byte_start >= 0 and sp.byte_start < sp.byte_end and sp.byte_end <= byte_len;
 };
 
+thm[exp] span_is_valid_implies_ordered(sp: MatchSpan, n: int):
+span_is_valid(sp, n) == true -> sp.byte_end - sp.byte_start >= 1 and sp.byte_start < n = prf {
+    unf span_is_valid;
+    lia;
+};
+
 fun span_less(a: MatchSpan, b: MatchSpan): bol = {
     if (a.byte_start != b.byte_start) {
         return a.byte_start < b.byte_start;

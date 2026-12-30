@@ -20,7 +20,7 @@ Interactive tab-completion should never pollute exact prefix hits with fuzzy mat
 | `MatchPreset::Smart` | Optimal fuzzy matching | `Smart` |
 | `MatchPreset::Loose` | Optimal fuzzy matching | `Ignore` |
 
-Helper functions: `preset_from_str`, `preset_name`, `preset_next`, and `config_for_preset`.
+Helper functions: `preset_from_str` (accepting `"off"`/`"false"`/`"none"`, `"tight"`, `"smart"`/`"true"`/`"on"`, `"loose"` case-insensitively), `preset_name`, `preset_next`, and `config_for_preset`.
 
 ## 6-Level `Quality` Classification
 

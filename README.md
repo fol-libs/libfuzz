@@ -9,7 +9,7 @@ A pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, `kind = "lib"`) Unicode-aware fuz
 - **Full Unicode 16.0.0 Support (`libunic@v0.1.0`):** O(1) static 256-byte ASCII lookup table on the hot path, with Unicode properties, simple case folding, and NFC/NFD diacritic normalization preserving exact UTF-8 byte spans (combining marks stay attached).
 - **Extended Query Grammar:** Space-separated AND atoms, `|` OR clauses, `'substring`, `^prefix`, `suffix$`, `^exact$`, `!negation` (`!`, `!'`, `!^`, `!$`, `!^$`), per-atom smart-case, and backslash escapes (`\ `, `\^`, `\'`, `\!`, `\|`, `\$`, `\\`).
 - **`oslo`-Grade Completion & Ranking:** 4-tier first-non-empty-wins escalation (`Exact` -> `CaseFold` -> `Piece` -> `Fuzzy`), 6-level `Quality` tiers with flag-dash-transparent acronyms, `O(N log k)` bounded min-heap `rank_top_k`, and `runs / (1 + ln(1 + age_hours))` frecency blending.
-- **Formally Verified Invariants:** 7 Lean-checked `thm[exp]` theorems (zero `admit;`) verified automatically by `fol code check`.
+- **Formally Verified Invariants:** 9 Lean-checked `thm[exp]` theorems (zero `admit;`) verified automatically by `fol code check`.
 
 ## Dependency
 
@@ -27,6 +27,8 @@ build.add_dep({
 ## Quickstart
 
 ### One-Shot Matching (`pro[exp]`)
+
+`quick_score`, `quick_match`, `matcher_score_str`, and `matcher_match_str` match a **single literal fuzzy needle** (no extended operators). Use `parse_query`, `matcher_score_query`, `matcher_match_query`, `matched_byte_spans`, `rank_items`, or `rank_top_k` for the full extended query grammar (`AND`, `|`, `'`, `^`, `$`, `!`).
 
 ```fol
 use libfuzz: pkg = {"libfuzz"};
