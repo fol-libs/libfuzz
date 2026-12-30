@@ -19,6 +19,41 @@ and rows * width <= 9223372036854775807
     ring;
 };
 
+// Validate caller-supplied window bounds and per-row column limits before DP indexing.
+fun sw_inputs_valid(
+    hay_len: int,
+    bonuses_len: int,
+    m: int,
+    bounds: WindowBounds,
+    first_pos[bor]: vec[int],
+    last_pos[bor]: vec[int],
+): bol = {
+    if (not bounds.matched or m <= 0 or hay_len <= 0 or bonuses_len < hay_len) {
+        return false;
+    };
+    if (.len(first_pos) < m or .len(last_pos) < m) {
+        return false;
+    };
+    var fi: int = bounds.first_idx;
+    var li: int = bounds.last_idx;
+    if (fi < 0 or fi > li or li >= hay_len) {
+        return false;
+    };
+    var[mut] r: int = 0;
+    while (r < m) {
+        var fp: int = first_pos[r];
+        var lp: int = last_pos[r];
+        if (fp < fi or lp > li or fp > lp) {
+            return false;
+        };
+        if (r > 0 and (fp <= first_pos[r - 1] or lp <= last_pos[r - 1])) {
+            return false;
+        };
+        r = r + 1;
+    };
+    return true;
+};
+
 pro reset_row_buf(buf[mut, bor]: vec[int], w: int, val: int): non = {
     buf.clear();
     var[mut] j: int = 0;
@@ -67,7 +102,7 @@ pro sw_step_row_score(
         if (j <= d_end and hay_cps[hi] == needle_ch) {
             var b: int = bonuses[hi];
             if (row == 0) {
-                d_val = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                d_val = single_match_score(b) + prefix_bonus_at(hi, cfg.prefer_prefix);
                 c_val = b;
             } else {
                 var diag_d: int = src_d[j - 1];
@@ -152,7 +187,7 @@ pro sw_step_row_trace(
         if (j <= d_end and hay_cps[hi] == needle_ch) {
             var b: int = bonuses[hi];
             if (row == 0) {
-                d_val = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                d_val = single_match_score(b) + prefix_bonus_at(hi, cfg.prefer_prefix);
                 c_val = b;
             } else {
                 var diag_d: int = src_d[j - 1];
@@ -212,15 +247,12 @@ pro[exp] sw_score_only(
     cur_c[mut, bor]: vec[int],
 ): int = {
     var m: int = .len(needle_cps);
-    if (not bounds.matched or m <= 0) {
+    if (not sw_inputs_valid(.len(hay_cps), .len(bonuses), m, bounds, first_pos, last_pos)) {
         return SCORE_NEG_INF;
     };
     var first_idx: int = bounds.first_idx;
     var last_idx: int = bounds.last_idx;
     var w: int = last_idx - first_idx + 1;
-    if (w <= 0) {
-        return SCORE_NEG_INF;
-    };
     if (m == 1) {
         var target: u32 = needle_cps[0];
         var[mut] best_sc: int = SCORE_NEG_INF;
@@ -228,7 +260,7 @@ pro[exp] sw_score_only(
         while (j < w) {
             var hi: int = first_idx + j;
             if (hay_cps[hi] == target) {
-                var sc: int = SCORE_MATCH + bonuses[hi] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                var sc: int = single_match_score(bonuses[hi]) + prefix_bonus_at(hi, cfg.prefer_prefix);
                 if (sc > best_sc) {
                     best_sc = sc;
                 };
@@ -321,15 +353,12 @@ pro[exp] sw_score_and_indices(
 ): int = {
     out_indices.clear();
     var m: int = .len(needle_cps);
-    if (not bounds.matched or m <= 0) {
+    if (not sw_inputs_valid(.len(hay_cps), .len(bonuses), m, bounds, first_pos, last_pos)) {
         return SCORE_NEG_INF;
     };
     var first_idx: int = bounds.first_idx;
     var last_idx: int = bounds.last_idx;
     var w: int = last_idx - first_idx + 1;
-    if (w <= 0) {
-        return SCORE_NEG_INF;
-    };
     if (m == 1) {
         var target: u32 = needle_cps[0];
         var[mut] best_sc: int = SCORE_NEG_INF;
@@ -338,7 +367,7 @@ pro[exp] sw_score_and_indices(
         while (j < w) {
             var hi: int = first_idx + j;
             if (hay_cps[hi] == target) {
-                var sc: int = SCORE_MATCH + bonuses[hi] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                var sc: int = single_match_score(bonuses[hi]) + prefix_bonus_at(hi, cfg.prefer_prefix);
                 if (sc > best_sc) {
                     best_sc = sc;
                     best_hi = hi;

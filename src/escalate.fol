@@ -5,49 +5,140 @@ typ PieceRange: rec = {
     end: int,
 };
 
+// Advance byte offset past any immediately following nonspacing or enclosing combining marks within limit.
+fun extend_combining_marks_in(raw[bor]: vec[u8], pos: int, limit: int): int = {
+    var n: int = .len(raw);
+    var[mut] lim: int = limit;
+    if (lim > n) { lim = n; };
+    var[mut] p: int = pos;
+    while (p < lim) {
+        var b0: int = .widen(raw[p]);
+        if (b0 < 128) { break; };
+        var st: libunic::utf8::Utf8Step = libunic::utf8::decode_at(raw, p);
+        if (not libunic::props::is_mark_nonspacing_or_enclosing(st.cp)) { break; };
+        var[mut] adv: int = st.len;
+        if (adv <= 0) { adv = 1; };
+        if (p + adv > lim) { break; };
+        p = p + adv;
+    };
+    return p;
+};
+
+// Advance byte offset past any immediately following combining marks in raw.
+fun extend_combining_marks(raw[bor]: vec[u8], pos: int): int = {
+    return extend_combining_marks_in(raw, pos, .len(raw));
+};
+
+fun bytes_slice_to_str(raw[bor]: vec[u8], start: int, len: int): str = {
+    var[mut] tmp: vec[u8] = {};
+    var[mut] i: int = 0;
+    while (i < len) {
+        tmp.push(raw[start + i]);
+        i = i + 1;
+    };
+    return .str_from_bytes(tmp);
+};
+
 // Exact byte-level prefix check.
 fun[exp] starts_with_exact(candidate: str, stem: str): bol = {
     return std::strn::starts_with(candidate, stem);
 };
 
-// Scalar-by-scalar Unicode case-folded prefix check returning matched UTF-8 byte end in candidate.
-fun prefix_byte_end_ignore_case(candidate: str, stem: str): opt[int] = {
-    var cb: vec[u8] = .str_bytes(candidate);
-    var sb: vec[u8] = .str_bytes(stem);
-    var cn: int = .len(cb);
-    var sn: int = .len(sb);
-    var[mut] pc: int = 0;
-    var[mut] ps: int = 0;
-    while (ps < sn) {
-        if (pc >= cn) { return nil; };
-        var bc: int = .widen(cb[pc]);
-        var bs: int = .widen(sb[ps]);
-        if (bc < 128 and bs < 128) {
-            var fc: u32 = fold_cp_ascii(libunic::scalar::to_u32(bc), true);
-            var fs: u32 = fold_cp_ascii(libunic::scalar::to_u32(bs), true);
-            if (fc != fs) { return nil; };
-            pc = pc + 1;
-            ps = ps + 1;
+// Case-folded (and optionally diacritic-folded) prefix check within byte slices, keeping combining marks intact.
+fun prefix_byte_end_folded(
+    cand_raw[bor]: vec[u8],
+    c_start: int,
+    c_end: int,
+    stem_raw[bor]: vec[u8],
+    s_start: int,
+    s_end: int,
+    norm_diac: bol,
+): opt[int] = {
+    if (s_start >= s_end) {
+        return c_start;
+    };
+    var[mut] pc: int = c_start;
+    var[mut] ps: int = s_start;
+    while (ps < s_end) {
+        var bs0: int = .widen(stem_raw[ps]);
+        var[mut] s_cp: u32 = 0;
+        var[mut] s_adv: int = 1;
+        var[mut] s_valid: bol = true;
+        var[mut] skip_stem: bol = false;
+        if (bs0 < 128) {
+            s_cp = libunic::scalar::to_u32(bs0);
         } else {
-            var sc: libunic::utf8::Utf8Step = libunic::utf8::decode_at([bor]cb, pc);
-            var ss: libunic::utf8::Utf8Step = libunic::utf8::decode_at([bor]sb, ps);
-            if (fold_cp_unicode(sc.cp, true) != fold_cp_unicode(ss.cp, true)) {
-                return nil;
+            var ss: libunic::utf8::Utf8Step = libunic::utf8::decode_at(stem_raw, ps);
+            s_cp = ss.cp;
+            s_valid = ss.valid;
+            if (ss.len > 0) { s_adv = ss.len; };
+            if (ps + s_adv > s_end) { return nil; };
+            if (norm_diac and libunic::props::is_mark_nonspacing_or_enclosing(s_cp)) {
+                ps = ps + s_adv;
+                skip_stem = true;
             };
-            var[mut] ac: int = sc.len;
-            if (ac <= 0) { ac = 1; };
-            var[mut] as_len: int = ss.len;
-            if (as_len <= 0) { as_len = 1; };
-            pc = pc + ac;
-            ps = ps + as_len;
+        };
+
+        if (not skip_stem) {
+            while (pc < c_end) {
+                var bc_chk: int = .widen(cand_raw[pc]);
+                if (bc_chk < 128 or not norm_diac) { break; };
+                var cs_chk: libunic::utf8::Utf8Step = libunic::utf8::decode_at(cand_raw, pc);
+                if (not libunic::props::is_mark_nonspacing_or_enclosing(cs_chk.cp)) { break; };
+                var[mut] c_skip: int = cs_chk.len;
+                if (c_skip <= 0) { c_skip = 1; };
+                if (pc + c_skip > c_end) { break; };
+                pc = pc + c_skip;
+            };
+            if (pc >= c_end) { return nil; };
+
+            var bc0: int = .widen(cand_raw[pc]);
+            if (bc0 < 128 and bs0 < 128) {
+                var fc: u32 = fold_cp_ascii(libunic::scalar::to_u32(bc0), true);
+                var fs: u32 = fold_cp_ascii(s_cp, true);
+                if (fc != fs) { return nil; };
+                pc = pc + 1;
+                ps = ps + 1;
+            } else {
+                var[mut] c_cp: u32 = 0;
+                var[mut] c_adv: int = 1;
+                var[mut] c_valid: bol = true;
+                if (bc0 < 128) {
+                    c_cp = libunic::scalar::to_u32(bc0);
+                } else {
+                    var sc: libunic::utf8::Utf8Step = libunic::utf8::decode_at(cand_raw, pc);
+                    c_cp = sc.cp;
+                    c_valid = sc.valid;
+                    if (sc.len > 0) { c_adv = sc.len; };
+                    if (pc + c_adv > c_end) { return nil; };
+                };
+                var[mut] c_str: str = "";
+                if (norm_diac and c_cp >= 128 and c_valid) {
+                    c_str = bytes_slice_to_str(cand_raw, pc, c_adv);
+                };
+                var[mut] s_str: str = "";
+                if (norm_diac and s_cp >= 128 and s_valid) {
+                    s_str = bytes_slice_to_str(stem_raw, ps, s_adv);
+                };
+                var nc: u32 = normalize_cp_pure(c_cp, true, norm_diac, c_str, c_valid);
+                var ns: u32 = normalize_cp_pure(s_cp, true, norm_diac, s_str, s_valid);
+                if (nc != ns) { return nil; };
+                pc = pc + c_adv;
+                ps = ps + s_adv;
+            };
         };
     };
-    return pc;
+    if (pc == c_start) {
+        return c_start;
+    };
+    return extend_combining_marks_in(cand_raw, pc, c_end);
 };
 
 // Scalar-by-scalar Unicode case-folded prefix check without intermediate string allocation.
 fun[exp] starts_with_ignore_case(candidate: str, stem: str): bol = {
-    var end_opt: opt[int] = prefix_byte_end_ignore_case(candidate, stem);
+    var cb: vec[u8] = .str_bytes(candidate);
+    var sb: vec[u8] = .str_bytes(stem);
+    var end_opt: opt[int] = prefix_byte_end_folded([bor]cb, 0, .len(cb), [bor]sb, 0, .len(sb), false);
     when (end_opt) {
         on(_end) { return true; }
         * { return false; }
@@ -75,66 +166,28 @@ fun split_piece_ranges(raw[bor]: vec[u8]): vec[PieceRange] = {
     return out;
 };
 
-fun piece_prefix_end(
-    cand_raw[bor]: vec[u8],
-    c_start: int,
-    c_end: int,
-    stem_raw[bor]: vec[u8],
-    s_start: int,
-    s_end: int,
-): opt[int] = {
-    var[mut] pc: int = c_start;
-    var[mut] ps: int = s_start;
-    while (ps < s_end) {
-        if (pc >= c_end) { return nil; };
-        var bc: int = .widen(cand_raw[pc]);
-        var bs: int = .widen(stem_raw[ps]);
-        if (bc < 128 and bs < 128) {
-            var fc: u32 = fold_cp_ascii(libunic::scalar::to_u32(bc), true);
-            var fs: u32 = fold_cp_ascii(libunic::scalar::to_u32(bs), true);
-            if (fc != fs) { return nil; };
-            pc = pc + 1;
-            ps = ps + 1;
-        } else {
-            var sc: libunic::utf8::Utf8Step = libunic::utf8::decode_at(cand_raw, pc);
-            var ss: libunic::utf8::Utf8Step = libunic::utf8::decode_at(stem_raw, ps);
-            if (fold_cp_unicode(sc.cp, true) != fold_cp_unicode(ss.cp, true)) {
-                return nil;
-            };
-            var[mut] ac: int = sc.len;
-            if (ac <= 0) { ac = 1; };
-            var[mut] as_len: int = ss.len;
-            if (as_len <= 0) { as_len = 1; };
-            if (pc + ac > c_end or ps + as_len > s_end) {
-                return nil;
-            };
-            pc = pc + ac;
-            ps = ps + as_len;
-        };
-    };
-    return pc;
-};
-
-fun utf8_scalar_count_range(raw[bor]: vec[u8], start: int, end_ex: int): int = {
+fun utf8_base_char_count_range(raw[bor]: vec[u8], start: int, end_ex: int, skip_marks: bol): int = {
     var[mut] pos: int = start;
     var[mut] cnt: int = 0;
     while (pos < end_ex) {
         var b0: int = .widen(raw[pos]);
         if (b0 < 128) {
             pos = pos + 1;
+            cnt = cnt + 1;
         } else {
             var st: libunic::utf8::Utf8Step = libunic::utf8::decode_at(raw, pos);
             var[mut] adv: int = st.len;
             if (adv <= 0) { adv = 1; };
+            if (not (skip_marks and cnt > 0 and libunic::props::is_mark_nonspacing_or_enclosing(st.cp))) {
+                cnt = cnt + 1;
+            };
             pos = pos + adv;
         };
-        cnt = cnt + 1;
     };
     return cnt;
 };
 
-// Match separator-delimited piece prefixes and return UTF-8 MatchSpans for each matched non-empty piece.
-fun[exp] piece_match_spans(candidate: str, stem: str): opt[vec[MatchSpan]] = {
+fun piece_match_spans_mode(candidate: str, stem: str, norm_diac: bol): opt[vec[MatchSpan]] = {
     var stem_raw: vec[u8] = .str_bytes(stem);
     var wanted: vec[PieceRange] = split_piece_ranges([bor]stem_raw);
     if (.len(wanted) <= 1) {
@@ -152,20 +205,23 @@ fun[exp] piece_match_spans(candidate: str, stem: str): opt[vec[MatchSpan]] = {
         var wr: PieceRange = wanted[k];
         var hr: PieceRange = have[k];
         if (wr.start < wr.end) {
-            var end_opt: opt[int] = piece_prefix_end(
+            var end_opt: opt[int] = prefix_byte_end_folded(
                 [bor]cand_raw, hr.start, hr.end,
-                [bor]stem_raw, wr.start, wr.end
+                [bor]stem_raw, wr.start, wr.end,
+                norm_diac
             );
             when (end_opt) {
                 on(end_b) {
-                    var cs: int = utf8_scalar_count_range([bor]cand_raw, 0, hr.start);
-                    var ce: int = cs + utf8_scalar_count_range([bor]cand_raw, hr.start, end_b);
-                    spans.push({
-                        byte_start = hr.start,
-                        byte_end = end_b,
-                        char_start = cs,
-                        char_end = ce,
-                    });
+                    if (end_b > hr.start) {
+                        var cs: int = utf8_base_char_count_range([bor]cand_raw, 0, hr.start, norm_diac);
+                        var ce: int = cs + utf8_base_char_count_range([bor]cand_raw, hr.start, end_b, norm_diac);
+                        spans.push({
+                            byte_start = hr.start,
+                            byte_end = end_b,
+                            char_start = cs,
+                            char_end = ce,
+                        });
+                    };
                 }
                 * { return nil; }
             };
@@ -173,6 +229,11 @@ fun[exp] piece_match_spans(candidate: str, stem: str): opt[vec[MatchSpan]] = {
         k = k + 1;
     };
     return spans;
+};
+
+// Match separator-delimited piece prefixes and return UTF-8 MatchSpans for each matched non-empty piece.
+fun[exp] piece_match_spans(candidate: str, stem: str): opt[vec[MatchSpan]] = {
+    return piece_match_spans_mode(candidate, stem, false);
 };
 
 // Report whether candidate matches stem via separator-delimited piece prefixes.
@@ -272,11 +333,23 @@ fun[exp] classify_quality(candidate: str, needle: str): Quality = {
     return classify_quality_cps([bor]have_ci, [bor]wanted_ci);
 };
 
-// Parse a MatchPreset name case-insensitively.
+// Parse a MatchPreset name or oslo alias case-insensitively.
 fun[exp] preset_from_str(name: str): opt[MatchPreset] = {
-    if (libunic::casing::eq_ignore_case_simple(name, "off")) { return MatchPreset::Off; };
+    if (
+        libunic::casing::eq_ignore_case_simple(name, "off")
+        or libunic::casing::eq_ignore_case_simple(name, "false")
+        or libunic::casing::eq_ignore_case_simple(name, "none")
+    ) {
+        return MatchPreset::Off;
+    };
     if (libunic::casing::eq_ignore_case_simple(name, "tight")) { return MatchPreset::Tight; };
-    if (libunic::casing::eq_ignore_case_simple(name, "smart")) { return MatchPreset::Smart; };
+    if (
+        libunic::casing::eq_ignore_case_simple(name, "smart")
+        or libunic::casing::eq_ignore_case_simple(name, "true")
+        or libunic::casing::eq_ignore_case_simple(name, "on")
+    ) {
+        return MatchPreset::Smart;
+    };
     if (libunic::casing::eq_ignore_case_simple(name, "loose")) { return MatchPreset::Loose; };
     return nil;
 };
@@ -301,13 +374,13 @@ fun[exp] preset_next(preset: MatchPreset): MatchPreset = {
     };
 };
 
-fun prefix_tier_score(cand_len: int, stem_len: int, is_exact: bol, cap: int): int = {
-    if (stem_len <= 0) { return 0; };
-    var[mut] base: int = stem_len * SCORE_MATCH + BONUS_BOUNDARY_WHITE * BONUS_FIRST_CHAR_MULTIPLIER;
+fun prefix_tier_score(cand_chars: int, stem_chars: int, is_exact: bol, cap: int): int = {
+    if (stem_chars <= 0) { return 0; };
+    var[mut] base: int = stem_chars * SCORE_MATCH + BONUS_BOUNDARY_WHITE * BONUS_FIRST_CHAR_MULTIPLIER;
     if (is_exact) {
         base = base + BONUS_BOUNDARY;
     };
-    return base - leftover_penalty(cand_len, stem_len, cap);
+    return base - leftover_penalty(cand_chars, stem_chars, cap);
 };
 
 // Run 4-tier first-non-empty-wins completion escalation: Exact -> CaseFold -> Piece -> Fuzzy.
@@ -324,15 +397,22 @@ pro[exp] escalate_items(
         return { tier = EscalationTier::None, items = {} };
     };
     var cfg: FuzzConfig = m.cfg;
+    var norm_diac: bol = cfg.normalize_diacritics;
     var stem_bytes: vec[u8] = .str_bytes(stem);
     var stem_blen: int = .len(stem_bytes);
-    var stem_clen: int = utf8_scalar_count_range([bor]stem_bytes, 0, stem_blen);
+    var stem_clen: int = utf8_base_char_count_range([bor]stem_bytes, 0, stem_blen, norm_diac);
 
     // Tier 1: exact case-sensitive prefix.
     var[mut] tier1: vec[RankedItem] = {};
     var[mut] i: int = 0;
     while (i < n) {
         if (starts_with_exact(items[i], stem)) {
+            var cand_b: vec[u8] = .str_bytes(items[i]);
+            var cand_clen: int = utf8_base_char_count_range([bor]cand_b, 0, .len(cand_b), norm_diac);
+            var[mut] end_b: int = 0;
+            if (stem_blen > 0) {
+                end_b = extend_combining_marks([bor]cand_b, stem_blen);
+            };
             var is_ex: bol = (items[i] == stem and stem_blen > 0);
             var[mut] q_tier: Quality = Quality::Prefix;
             if (stem_blen == 0) {
@@ -340,10 +420,11 @@ pro[exp] escalate_items(
             } else if (is_ex) {
                 q_tier = Quality::Exact;
             };
-            var sc: int = prefix_tier_score(.len(items[i]), stem_blen, is_ex, cfg.leftover_penalty_cap);
+            var sc: int = prefix_tier_score(cand_clen, stem_clen, is_ex, cfg.leftover_penalty_cap);
             var[mut] sp: vec[MatchSpan] = {};
-            if (collect_spans and stem_blen > 0) {
-                sp.push({ byte_start = 0, byte_end = stem_blen, char_start = 0, char_end = stem_clen });
+            if (collect_spans and end_b > 0) {
+                var ce: int = utf8_base_char_count_range([bor]cand_b, 0, end_b, norm_diac);
+                sp.push({ byte_start = 0, byte_end = end_b, char_start = 0, char_end = ce });
             };
             tier1.push({
                 index = i,
@@ -364,22 +445,27 @@ pro[exp] escalate_items(
         return { tier = EscalationTier::None, items = {} };
     };
 
-    // Tier 2: Unicode case-folded prefix.
+    // Tier 2: Unicode case-folded (and diacritic-aware) prefix.
     var[mut] tier2: vec[RankedItem] = {};
     i = 0;
     while (i < n) {
-        var end_opt: opt[int] = prefix_byte_end_ignore_case(items[i], stem);
+        var cand_b: vec[u8] = .str_bytes(items[i]);
+        var end_opt: opt[int] = prefix_byte_end_folded(
+            [bor]cand_b, 0, .len(cand_b),
+            [bor]stem_bytes, 0, stem_blen,
+            norm_diac
+        );
         when (end_opt) {
             on(end_b) {
-                var is_ex: bol = (end_b == .len(items[i]) and end_b > 0);
+                var cand_clen: int = utf8_base_char_count_range([bor]cand_b, 0, .len(cand_b), norm_diac);
+                var matched_clen: int = utf8_base_char_count_range([bor]cand_b, 0, end_b, norm_diac);
+                var is_ex: bol = (end_b == .len(cand_b) and end_b > 0);
                 var[mut] q_tier: Quality = Quality::Prefix;
                 if (is_ex) { q_tier = Quality::Exact; };
-                var sc: int = prefix_tier_score(.len(items[i]), end_b, is_ex, cfg.leftover_penalty_cap);
+                var sc: int = prefix_tier_score(cand_clen, matched_clen, is_ex, cfg.leftover_penalty_cap);
                 var[mut] sp: vec[MatchSpan] = {};
                 if (collect_spans and end_b > 0) {
-                    var cand_b: vec[u8] = .str_bytes(items[i]);
-                    var ce: int = utf8_scalar_count_range([bor]cand_b, 0, end_b);
-                    sp.push({ byte_start = 0, byte_end = end_b, char_start = 0, char_end = ce });
+                    sp.push({ byte_start = 0, byte_end = end_b, char_start = 0, char_end = matched_clen });
                 };
                 tier2.push({
                     index = i,
@@ -399,16 +485,18 @@ pro[exp] escalate_items(
         return { tier = EscalationTier::CaseFold, items = tier2 };
     };
 
-    // Tier 3: separator-delimited piece prefix.
+    // Tier 3: separator-delimited piece prefix (diacritic-aware).
     var[mut] tier3: vec[RankedItem] = {};
     i = 0;
     while (i < n) {
-        var p_opt: opt[vec[MatchSpan]] = piece_match_spans(items[i], stem);
+        var p_opt: opt[vec[MatchSpan]] = piece_match_spans_mode(items[i], stem, norm_diac);
         when (p_opt) {
             on(pspans) {
+                var cand_b: vec[u8] = .str_bytes(items[i]);
+                var cand_clen: int = utf8_base_char_count_range([bor]cand_b, 0, .len(cand_b), norm_diac);
                 var q_tier: Quality = classify_quality(items[i], stem);
                 var sc: int = stem_clen * SCORE_MATCH + .len(pspans) * BONUS_BOUNDARY
-                - leftover_penalty(.len(items[i]), stem_blen, cfg.leftover_penalty_cap);
+                - leftover_penalty(cand_clen, stem_clen, cfg.leftover_penalty_cap);
                 var[mut] sp: vec[MatchSpan] = {};
                 if (collect_spans) { sp = pspans; };
                 tier3.push({
@@ -430,35 +518,11 @@ pro[exp] escalate_items(
     };
 
     // Tier 4: fuzzy query matcher when preset != Off.
-    var[mut] is_off: bol = false;
-    when (preset) {
-        is(MatchPreset::Off) { is_off = true; }
-        * {}
-    };
-    if (is_off) {
+    var q: Query = parse_query_preset(stem, preset, cfg);
+    if (q.disabled) {
         return { tier = EscalationTier::None, items = {} };
     };
-
-    var[mut] eff_mode: CaseMode = CaseMode::Smart;
-    when (preset) {
-        is(MatchPreset::Loose) { eff_mode = CaseMode::Ignore; }
-        * { eff_mode = CaseMode::Smart; }
-    };
-    var eff_cfg: FuzzConfig = {
-        case_mode = eff_mode,
-        scheme = cfg.scheme,
-        normalize_diacritics = cfg.normalize_diacritics,
-        prefer_prefix = cfg.prefer_prefix,
-        leftover_penalty_cap = cfg.leftover_penalty_cap,
-        rank_order = cfg.rank_order,
-        max_haystack_len = cfg.max_haystack_len,
-        max_needle_len = cfg.max_needle_len,
-        max_dp_cells = cfg.max_dp_cells,
-    };
-    var q: Query = parse_query_preset(stem, preset, eff_cfg);
-    matcher_set_config(m, eff_cfg);
     var ranked: vec[RankedItem] = rank_items_query(m, [bor]q, items, collect_spans);
-    matcher_set_config(m, cfg);
     if (.len(ranked) > 0) {
         return { tier = EscalationTier::Fuzzy, items = ranked };
     };

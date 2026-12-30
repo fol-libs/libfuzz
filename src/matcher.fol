@@ -97,6 +97,13 @@ pro[exp] matcher_prepare_haystack(m[mut, bor]: Matcher, haystack: str): non = {
         pos = pos + 1;
     };
 
+    if (pos < n and m.hay_is_ascii) {
+        var next_b: int = .widen(raw[pos]);
+        if (next_b >= 128) {
+            m.hay_is_ascii = false;
+        };
+    };
+
     if (not m.hay_is_ascii) {
         while (pos < n) {
             var b0: u8 = raw[pos];
@@ -167,7 +174,7 @@ pro[exp] matcher_prepare_haystack(m[mut, bor]: Matcher, haystack: str): non = {
         if (is_path and m.hay_last_sep >= 0) {
             if (i == m.hay_last_sep + 1) {
                 bval = bval + BONUS_PATH_FILENAME;
-            } else if (i > m.hay_last_sep + 1) {
+            } else if (i > m.hay_last_sep + 1 and i <= end_non_sep) {
                 bval = bval + 1;
             };
         };
@@ -186,7 +193,7 @@ fun matcher_hay_cp(m[bor]: Matcher, idx: int, ignore_case: bol): u32 = {
 fun matcher_score_contiguous(m[bor]: Matcher, start: int, nlen: int): int = {
     if (nlen <= 0) { return 0; };
     var b0: int = m.hay_bonuses[start];
-    var[mut] total: int = SCORE_MATCH + b0 * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(start, m.cfg.prefer_prefix);
+    var[mut] total: int = single_match_score(b0) + prefix_bonus_at(start, m.cfg.prefer_prefix);
     var[mut] consec: int = b0;
     var[mut] k: int = 1;
     while (k < nlen) {
@@ -217,329 +224,67 @@ pro matcher_push_contiguous(m[mut, bor]: Matcher, start: int, nlen: int): non = 
     return;
 };
 
-pro matcher_compute_bounds(m[mut, bor]: Matcher, needle[bor]: vec[u32], ignore_case: bol): WindowBounds = {
-    m.first_pos.clear();
-    m.last_pos.clear();
-    var hlen: int = .len(m.hay_cps_ci);
-    var nlen: int = .len(needle);
-    if (nlen <= 0 or hlen <= 0 or nlen > hlen) {
-        return { matched = false, first_idx = 0, last_idx = 0 };
-    };
-    var[mut] ni: int = 0;
-    var[mut] hi: int = 0;
-    while (hi < hlen and ni < nlen) {
-        if (matcher_hay_cp([bor]m, hi, ignore_case) == needle[ni]) {
-            m.first_pos.push(hi);
-            ni = ni + 1;
-        };
-        hi = hi + 1;
-    };
-    if (ni < nlen) {
-        return { matched = false, first_idx = 0, last_idx = 0 };
-    };
-    var first_idx: int = m.first_pos[0];
-    var[mut] k: int = 0;
-    while (k < nlen) {
-        m.last_pos.push(0);
-        k = k + 1;
-    };
-    ni = nlen - 1;
-    hi = hlen - 1;
-    while (hi >= first_idx and ni >= 0) {
-        if (matcher_hay_cp([bor]m, hi, ignore_case) == needle[ni]) {
-            m.last_pos[ni] = hi;
-            ni = ni - 1;
-        };
-        hi = hi - 1;
-    };
-    return { matched = true, first_idx = first_idx, last_idx = m.last_pos[nlen - 1] };
-};
-
-pro matcher_greedy_fallback(
-    m[mut, bor]: Matcher,
-    needle[bor]: vec[u32],
-    first_idx: int,
-    last_idx: int,
-    ignore_case: bol,
-    collect_indices: bol,
-): int = {
-    var nlen: int = .len(needle);
-    var prefer_prefix: bol = m.cfg.prefer_prefix;
-    var[mut] total: int = 0;
-    var[mut] prev_match: int = -1;
-    var[mut] consec: int = 0;
-    var[mut] search_start: int = first_idx;
-    var[mut] ni: int = 0;
-    while (ni < nlen) {
-        var target: u32 = needle[ni];
-        var lim: int = m.last_pos[ni];
-        var[mut] p: int = search_start;
-        var[mut] first_hit: int = -1;
-        while (p <= lim) {
-            if (matcher_hay_cp([bor]m, p, ignore_case) == target) {
-                first_hit = p;
-                break;
-            };
-            p = p + 1;
-        };
-        if (first_hit < 0) {
-            if (collect_indices) { m.scratch_indices.clear(); };
-            return SCORE_NEG_INF;
-        };
-        var[mut] scan_end: int = first_hit + 16;
-        if (scan_end > lim) { scan_end = lim; };
-        var[mut] best_p: int = first_hit;
-        var[mut] best_delta: int = SCORE_NEG_INF;
-        var[mut] best_consec: int = 0;
-        p = first_hit;
-        while (p <= scan_end) {
-            if (matcher_hay_cp([bor]m, p, ignore_case) == target) {
-                var bp: int = m.hay_bonuses[p];
-                var[mut] delta: int = 0;
-                var[mut] next_c: int = bp;
-                if (ni == 0) {
-                    delta = SCORE_MATCH + bp * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(p, prefer_prefix);
-                } else if (p == prev_match + 1) {
-                    next_c = max3_int(BONUS_CONSECUTIVE, consec, bp);
-                    delta = SCORE_MATCH + next_c;
-                } else {
-                    var gap: int = p - prev_match - 1;
-                    var pen: int = PENALTY_GAP_START + (gap - 1) * PENALTY_GAP_EXTENSION;
-                    delta = SCORE_MATCH + bp - pen;
-                };
-                if (delta > best_delta) {
-                    best_delta = delta;
-                    best_p = p;
-                    best_consec = next_c;
-                };
-            };
-            p = p + 1;
-        };
-        total = total + best_delta;
-        prev_match = best_p;
-        consec = best_consec;
-        search_start = best_p + 1;
-        if (collect_indices) {
-            m.scratch_indices.push(best_p);
-        };
-        ni = ni + 1;
-    };
-    return total;
-};
-
+// Evaluate a Fuzzy atom by delegating directly to compute_window_bounds and sw_score_*.
 pro matcher_eval_fuzzy(
     m[mut, bor]: Matcher,
     needle[bor]: vec[u32],
     ignore_case: bol,
     collect_indices: bol,
 ): opt[int] = {
-    var bounds: WindowBounds = matcher_compute_bounds(m, needle, ignore_case);
-    if (not bounds.matched) {
-        return nil;
-    };
-    var nlen: int = .len(needle);
-    var first_idx: int = bounds.first_idx;
-    var last_idx: int = bounds.last_idx;
-    var w: int = last_idx - first_idx + 1;
-    var prefer_prefix: bol = m.cfg.prefer_prefix;
-
-    if (nlen == 1) {
-        var target: u32 = needle[0];
-        var[mut] best_sc: int = SCORE_NEG_INF;
-        var[mut] best_hi: int = -1;
-        var[mut] j: int = 0;
-        while (j < w) {
-            var hi: int = first_idx + j;
-            if (matcher_hay_cp([bor]m, hi, ignore_case) == target) {
-                var sc: int = SCORE_MATCH + m.hay_bonuses[hi] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, prefer_prefix);
-                if (sc > best_sc) {
-                    best_sc = sc;
-                    best_hi = hi;
-                };
-            };
-            j = j + 1;
+    var cfg: FuzzConfig = m.cfg;
+    if (ignore_case) {
+        var bounds: WindowBounds = compute_window_bounds(
+            [bor]m.hay_cps_ci, needle, [mut, bor]m.first_pos, [mut, bor]m.last_pos
+        );
+        if (not bounds.matched) { return nil; };
+        var[mut] sc: int = SCORE_NEG_INF;
+        if (collect_indices) {
+            sc = sw_score_and_indices(
+                [bor]m.hay_cps_ci, [bor]m.hay_bonuses, needle, bounds,
+                [bor]m.first_pos, [bor]m.last_pos, cfg,
+                [mut, bor]m.prev_m, [mut, bor]m.cur_m,
+                [mut, bor]m.prev_d, [mut, bor]m.cur_d,
+                [mut, bor]m.prev_c, [mut, bor]m.cur_c,
+                [mut, bor]m.trace_buf, [mut, bor]m.scratch_indices
+            );
+        } else {
+            sc = sw_score_only(
+                [bor]m.hay_cps_ci, [bor]m.hay_bonuses, needle, bounds,
+                [bor]m.first_pos, [bor]m.last_pos, cfg,
+                [mut, bor]m.prev_m, [mut, bor]m.cur_m,
+                [mut, bor]m.prev_d, [mut, bor]m.cur_d,
+                [mut, bor]m.prev_c, [mut, bor]m.cur_c
+            );
         };
-        if (best_hi < 0) { return nil; };
-        if (collect_indices) { m.scratch_indices.push(best_hi); };
-        return best_sc;
+        if (sc <= SCORE_NEG_INF) { return nil; };
+        return sc;
     };
 
-    if (m.cfg.max_dp_cells <= 0 or nlen * w > m.cfg.max_dp_cells) {
-        var gsc: int = matcher_greedy_fallback(m, needle, first_idx, last_idx, ignore_case, collect_indices);
-        if (gsc <= SCORE_NEG_INF) { return nil; };
-        return gsc;
-    };
-
-    reset_row_buf([mut, bor]m.prev_m, w, SCORE_NEG_INF);
-    reset_row_buf([mut, bor]m.cur_m, w, SCORE_NEG_INF);
-    reset_row_buf([mut, bor]m.prev_d, w, SCORE_NEG_INF);
-    reset_row_buf([mut, bor]m.cur_d, w, SCORE_NEG_INF);
-    reset_row_buf([mut, bor]m.prev_c, w, 0);
-    reset_row_buf([mut, bor]m.cur_c, w, 0);
-
+    var bounds_cs: WindowBounds = compute_window_bounds(
+        [bor]m.hay_cps_cs, needle, [mut, bor]m.first_pos, [mut, bor]m.last_pos
+    );
+    if (not bounds_cs.matched) { return nil; };
+    var[mut] sc_cs: int = SCORE_NEG_INF;
     if (collect_indices) {
-        var total_cells: int = nlen * w;
-        m.trace_buf.clear();
-        var[mut] fi: int = 0;
-        while (fi < total_cells) {
-            m.trace_buf.push(0);
-            fi = fi + 1;
-        };
+        sc_cs = sw_score_and_indices(
+            [bor]m.hay_cps_cs, [bor]m.hay_bonuses, needle, bounds_cs,
+            [bor]m.first_pos, [bor]m.last_pos, cfg,
+            [mut, bor]m.prev_m, [mut, bor]m.cur_m,
+            [mut, bor]m.prev_d, [mut, bor]m.cur_d,
+            [mut, bor]m.prev_c, [mut, bor]m.cur_c,
+            [mut, bor]m.trace_buf, [mut, bor]m.scratch_indices
+        );
+    } else {
+        sc_cs = sw_score_only(
+            [bor]m.hay_cps_cs, [bor]m.hay_bonuses, needle, bounds_cs,
+            [bor]m.first_pos, [bor]m.last_pos, cfg,
+            [mut, bor]m.prev_m, [mut, bor]m.cur_m,
+            [mut, bor]m.prev_d, [mut, bor]m.cur_d,
+            [mut, bor]m.prev_c, [mut, bor]m.cur_c
+        );
     };
-
-    var[mut] row: int = 0;
-    while (row < nlen) {
-        var r_start: int = m.first_pos[row] - first_idx;
-        var d_end: int = m.last_pos[row] - first_idx;
-        var[mut] m_end: int = d_end;
-        if (row + 1 < nlen) {
-            m_end = m.last_pos[row + 1] - first_idx - 1;
-        };
-        var needle_ch: u32 = needle[row];
-        var even_row: bol = (row % 2 == 0);
-        var[mut] cur_gap: int = SCORE_NEG_INF;
-        var[mut] prev_col_d: int = SCORE_NEG_INF;
-        var[mut] j: int = r_start;
-        while (j <= m_end) {
-            var[mut] flags: int = 0;
-            if (j > r_start) {
-                var[mut] from_d: int = SCORE_NEG_INF;
-                if (prev_col_d > SCORE_NEG_INF) { from_d = prev_col_d - PENALTY_GAP_START; };
-                var[mut] from_g: int = SCORE_NEG_INF;
-                if (cur_gap > SCORE_NEG_INF) { from_g = cur_gap - PENALTY_GAP_EXTENSION; };
-                if (from_d >= from_g) {
-                    cur_gap = from_d;
-                    flags = .bit_or(flags, .widen(TRACE_G_START));
-                } else {
-                    cur_gap = from_g;
-                };
-            };
-            var hi: int = first_idx + j;
-            var[mut] d_val: int = SCORE_NEG_INF;
-            var[mut] c_val: int = 0;
-            if (j <= d_end and matcher_hay_cp([bor]m, hi, ignore_case) == needle_ch) {
-                var b: int = m.hay_bonuses[hi];
-                if (row == 0) {
-                    d_val = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, prefer_prefix);
-                    c_val = b;
-                } else {
-                    var[mut] diag_d: int = SCORE_NEG_INF;
-                    var[mut] diag_m: int = SCORE_NEG_INF;
-                    var[mut] diag_c: int = 0;
-                    if (even_row) {
-                        diag_d = m.prev_d[j - 1];
-                        diag_m = m.prev_m[j - 1];
-                        diag_c = m.prev_c[j - 1];
-                    } else {
-                        diag_d = m.cur_d[j - 1];
-                        diag_m = m.cur_m[j - 1];
-                        diag_c = m.cur_c[j - 1];
-                    };
-                    var consec_b: int = max3_int(BONUS_CONSECUTIVE, diag_c, b);
-                    var[mut] score_consec: int = SCORE_NEG_INF;
-                    if (diag_d > SCORE_NEG_INF) { score_consec = diag_d + SCORE_MATCH + consec_b; };
-                    var[mut] score_gap: int = SCORE_NEG_INF;
-                    if (diag_m > SCORE_NEG_INF) { score_gap = diag_m + SCORE_MATCH + b; };
-                    if (score_consec > SCORE_NEG_INF or score_gap > SCORE_NEG_INF) {
-                        if (score_consec >= score_gap) {
-                            d_val = score_consec;
-                            c_val = consec_b;
-                            flags = .bit_or(flags, .widen(TRACE_D_CONSEC));
-                        } else {
-                            d_val = score_gap;
-                            c_val = b;
-                            flags = .bit_or(flags, .widen(TRACE_D_GAP));
-                        };
-                    };
-                };
-            };
-            var[mut] m_val: int = cur_gap;
-            if (d_val >= cur_gap) {
-                m_val = d_val;
-                flags = .bit_or(flags, .widen(TRACE_M_TAKE_D));
-            };
-            if (even_row) {
-                m.cur_d[j] = d_val;
-                m.cur_c[j] = c_val;
-                m.cur_m[j] = m_val;
-            } else {
-                m.prev_d[j] = d_val;
-                m.prev_c[j] = c_val;
-                m.prev_m[j] = m_val;
-            };
-            if (collect_indices) {
-                m.trace_buf[dp_cell_index(row, j, w)] = libunic::scalar::to_u8(flags);
-            };
-            prev_col_d = d_val;
-            j = j + 1;
-        };
-        row = row + 1;
-    };
-
-    var last_start: int = m.first_pos[nlen - 1] - first_idx;
-    var last_end: int = m.last_pos[nlen - 1] - first_idx;
-    var[mut] best: int = SCORE_NEG_INF;
-    var[mut] best_j: int = -1;
-    var[mut] j: int = last_start;
-    var last_even: bol = ((nlen - 1) % 2 == 0);
-    while (j <= last_end) {
-        var[mut] cand: int = SCORE_NEG_INF;
-        if (last_even) { cand = m.cur_d[j]; } else { cand = m.prev_d[j]; };
-        if (cand > best) {
-            best = cand;
-            best_j = j;
-        };
-        j = j + 1;
-    };
-    if (best <= SCORE_NEG_INF or best_j < 0) {
-        return nil;
-    };
-
-    if (collect_indices) {
-        var[mut] ti: int = nlen - 1;
-        var[mut] tj: int = best_j;
-        var[mut] mode: int = 0;
-        while (ti >= 0 and tj >= 0) {
-            var flags: int = .widen(m.trace_buf[dp_cell_index(ti, tj, w)]);
-            if (mode == 0) {
-                m.scratch_indices.push(first_idx + tj);
-                if (ti == 0) { break; };
-                if (.bit_and(flags, .widen(TRACE_D_CONSEC)) != 0) {
-                    ti = ti - 1;
-                    tj = tj - 1;
-                    mode = 0;
-                } else {
-                    ti = ti - 1;
-                    tj = tj - 1;
-                    mode = 1;
-                };
-            } else if (mode == 1) {
-                if (.bit_and(flags, .widen(TRACE_M_TAKE_D)) != 0) {
-                    mode = 0;
-                } else {
-                    mode = 2;
-                };
-            } else {
-                if (.bit_and(flags, .widen(TRACE_G_START)) != 0) {
-                    tj = tj - 1;
-                    mode = 0;
-                } else {
-                    tj = tj - 1;
-                    mode = 2;
-                };
-            };
-        };
-        var[mut] lo: int = 0;
-        var[mut] hi: int = .len(m.scratch_indices) - 1;
-        while (lo < hi) {
-            var tmp: int = m.scratch_indices[lo];
-            m.scratch_indices[lo] = m.scratch_indices[hi];
-            m.scratch_indices[hi] = tmp;
-            lo = lo + 1;
-            hi = hi - 1;
-        };
-    };
-    return best;
+    if (sc_cs <= SCORE_NEG_INF) { return nil; };
+    return sc_cs;
 };
 
 // Evaluate a single Atom against the currently prepared haystack in Matcher.
@@ -609,47 +354,52 @@ pro[exp] matcher_eval_atom(m[mut, bor]: Matcher, atom[bor]: Atom, collect_indice
 
 // Map matched normalized-char indices to coalesced UTF-8 byte spans using Matcher's prepared tables.
 fun matcher_indices_to_spans(m[bor]: Matcher, indices[bor]: vec[int]): vec[MatchSpan] = {
-    var bound: int = .len(m.hay_byte_starts);
-    var elen: int = .len(m.hay_byte_ends);
-    var[mut] lim: int = bound;
-    if (elen < lim) { lim = elen; };
-    var n: int = .len(indices);
-    var[mut] out: vec[MatchSpan] = {};
-    var[mut] prev_ci: int = -1;
-    var[mut] i: int = 0;
-    while (i < n) {
-        var ci: int = indices[i];
-        if (ci >= 0 and ci < lim and ci != prev_ci) {
-            prev_ci = ci;
-            var bs: int = m.hay_byte_starts[ci];
-            var be: int = m.hay_byte_ends[ci];
-            if (bs >= 0 and bs < be) {
-                var olen: int = .len(out);
-                if (olen > 0 and bs <= out[olen - 1].byte_end) {
-                    var prev_sp: MatchSpan = out[olen - 1];
-                    var[mut] new_be: int = prev_sp.byte_end;
-                    if (be > new_be) { new_be = be; };
-                    var[mut] new_ce: int = prev_sp.char_end;
-                    if (ci + 1 > new_ce) { new_ce = ci + 1; };
-                    out[olen - 1] = {
-                        byte_start = prev_sp.byte_start,
-                        byte_end = new_be,
-                        char_start = prev_sp.char_start,
-                        char_end = new_ce,
-                    };
-                } else {
-                    out.push({
-                        byte_start = bs,
-                        byte_end = be,
-                        char_start = ci,
-                        char_end = ci + 1,
-                    });
+    return indices_to_byte_spans(indices, [bor]m.hay_byte_starts, [bor]m.hay_byte_ends);
+};
+
+// Pure scalar normalization mirroring normalize_cp_into identically via libunic::norm::to_nfd.
+fun normalize_cp_pure(cp: u32, ignore_case: bol, strip_diac: bol, ch_str: str, step_valid: bol): u32 = {
+    if (cp < 128) {
+        return fold_cp_ascii(cp, ignore_case);
+    };
+    var[mut] base: u32 = cp;
+    if (strip_diac and step_valid) {
+        var nfd_str: str = libunic::norm::to_nfd(ch_str);
+        var nfd_bytes: vec[u8] = .str_bytes(nfd_str);
+        var nlen: int = .len(nfd_bytes);
+        var[mut] cps: vec[u32] = {};
+        var[mut] p: int = 0;
+        while (p < nlen) {
+            var st: libunic::utf8::Utf8Step = libunic::utf8::decode_at([bor]nfd_bytes, p);
+            cps.push(st.cp);
+            var[mut] adv: int = st.len;
+            if (adv <= 0) { adv = 1; };
+            p = p + adv;
+        };
+        var dlen: int = .len(cps);
+        if (dlen == 1) {
+            base = cps[0];
+        } else if (dlen > 1) {
+            var[mut] has_mark: bol = false;
+            var[mut] first_non_mark: u32 = cp;
+            var[mut] found_non_mark: bol = false;
+            var[mut] i: int = 0;
+            while (i < dlen) {
+                var c: u32 = cps[i];
+                if (libunic::props::is_mark_nonspacing_or_enclosing(c)) {
+                    has_mark = true;
+                } else if (not found_non_mark) {
+                    first_non_mark = c;
+                    found_non_mark = true;
                 };
+                i = i + 1;
+            };
+            if (has_mark and found_non_mark) {
+                base = first_non_mark;
             };
         };
-        i = i + 1;
     };
-    return out;
+    return fold_cp_unicode(base, ignore_case);
 };
 
 // Normalize a needle string into codepoints matching Matcher haystack normalization.
@@ -673,16 +423,11 @@ fun normalize_needle_cps(needle: str, ignore_case: bol, strip_diac: bol, max_len
             if (strip_diac and libunic::props::is_mark_nonspacing_or_enclosing(cp)) {
                 pos = pos + adv;
             } else {
-                var[mut] base: u32 = cp;
-                if (strip_diac and step.valid and not (cp >= 44032 and cp <= 55203)) {
-                    var ch_str: str = std::strn::sub(needle, pos, adv);
-                    var stripped: str = libunic::norm::strip_diacritics(ch_str);
-                    var sbytes: vec[u8] = .str_bytes(stripped);
-                    if (.len(sbytes) > 0) {
-                        base = libunic::utf8::decode_at([bor]sbytes, 0).cp;
-                    };
+                var[mut] ch_str: str = "";
+                if (strip_diac and step.valid) {
+                    ch_str = std::strn::sub(needle, pos, adv);
                 };
-                out.push(fold_cp_unicode(base, ignore_case));
+                out.push(normalize_cp_pure(cp, ignore_case, strip_diac, ch_str, step.valid));
                 pos = pos + adv;
             };
         };

@@ -4,15 +4,15 @@
 fun[exp] frecency_score(runs: int, age_hours: flt): flt = {
     if (runs <= 0) { return 0.0; };
     var[mut] age: flt = age_hours;
-    if (age < 0.0) { age = 0.0; };
+    if (not (age >= 0.0)) { age = 0.0; };
     return .int_to_flt(runs) / (1.0 + .ln(1.0 + age));
 };
 
 // Convert frecency score into an additive integer bonus scaled by weight.
 fun[exp] frecency_bonus(runs: int, age_hours: flt, weight: flt): int = {
-    if (runs <= 0 or weight <= 0.0) { return 0; };
+    if (runs <= 0 or not (weight > 0.0)) { return 0; };
     var prod: flt = frecency_score(runs, age_hours) * weight;
-    if (prod <= 0.0) { return 0; };
+    if (not (prod > 0.0)) { return 0; };
     return .flt_to_int(prod + 0.5);
 };
 

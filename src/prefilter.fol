@@ -99,7 +99,14 @@ pro[exp] greedy_fallback_match(
     };
     var h_len: int = .len(hay_cps);
     var n_len: int = .len(needle_cps);
-    if (n_len <= 0 or h_len <= 0 or first_idx < 0 or last_idx >= h_len or first_idx > last_idx) {
+    if (
+        n_len <= 0
+        or h_len <= 0
+        or .len(bonuses) < h_len
+        or first_idx < 0
+        or last_idx >= h_len
+        or first_idx > last_idx
+    ) {
         return SCORE_NEG_INF;
     };
     var[mut] max_pos: vec[int] = {};
@@ -153,7 +160,7 @@ pro[exp] greedy_fallback_match(
                 var[mut] delta: int = 0;
                 var[mut] next_c: int = bonuses[p];
                 if (ni == 0) {
-                    delta = SCORE_MATCH + bonuses[p] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(p, cfg.prefer_prefix);
+                    delta = single_match_score(bonuses[p]) + prefix_bonus_at(p, cfg.prefer_prefix);
                 } else if (p == prev_match + 1) {
                     next_c = max3_int(BONUS_CONSECUTIVE, consec, bonuses[p]);
                     delta = SCORE_MATCH + next_c;

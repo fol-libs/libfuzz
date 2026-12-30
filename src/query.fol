@@ -5,6 +5,11 @@ typ ParsedTok: rec = {
     escaped: vec[bol],
 };
 
+typ ScoreQuality: rec = {
+    score: int,
+    quality: Quality,
+};
+
 fun is_escapable_op(b: int): bol = {
     return b == 32 or b == 9 or b == 94 or b == 39 or b == 33 or b == 124 or b == 36 or b == 92;
 };
@@ -137,11 +142,37 @@ fun parse_atom_token(tok[bor]: ParsedTok, is_tight: bol, cfg: FuzzConfig): opt[A
 
 // Parse an extended query string under a specific MatchPreset and FuzzConfig.
 fun[exp] parse_query_preset(input: str, preset: MatchPreset, cfg: FuzzConfig): Query = {
+    var[mut] is_off: bol = false;
     var[mut] is_tight: bol = false;
+    var[mut] eff_case: CaseMode = cfg.case_mode;
     when (preset) {
+        is(MatchPreset::Off) { is_off = true; }
         is(MatchPreset::Tight) { is_tight = true; }
-        * {}
+        is(MatchPreset::Loose) { eff_case = CaseMode::Ignore; }
+        is(MatchPreset::Smart) {}
     };
+    if (is_off) {
+        return {
+            raw = input,
+            clauses = {},
+            has_positive = false,
+            total_needle_len = 0,
+            empty = false,
+            disabled = true,
+        };
+    };
+    var eff_cfg: FuzzConfig = {
+        case_mode = eff_case,
+        scheme = cfg.scheme,
+        normalize_diacritics = cfg.normalize_diacritics,
+        prefer_prefix = cfg.prefer_prefix,
+        leftover_penalty_cap = cfg.leftover_penalty_cap,
+        rank_order = cfg.rank_order,
+        max_haystack_len = cfg.max_haystack_len,
+        max_needle_len = cfg.max_needle_len,
+        max_dp_cells = cfg.max_dp_cells,
+    };
+
     var toks: vec[ParsedTok] = tokenize_query(input);
     var tn: int = .len(toks);
     var[mut] clauses: vec[OrClause] = {};
@@ -153,7 +184,7 @@ fun[exp] parse_query_preset(input: str, preset: MatchPreset, cfg: FuzzConfig): Q
                 pending_or = true;
             };
         } else {
-            var atom_opt: opt[Atom] = parse_atom_token([bor]toks[i], is_tight, cfg);
+            var atom_opt: opt[Atom] = parse_atom_token([bor]toks[i], is_tight, eff_cfg);
             when (atom_opt) {
                 on(atom) {
                     if (pending_or and .len(clauses) > 0) {
@@ -203,6 +234,7 @@ fun[exp] parse_query_preset(input: str, preset: MatchPreset, cfg: FuzzConfig): Q
         has_positive = has_pos,
         total_needle_len = total_len,
         empty = (.len(clauses) == 0),
+        disabled = false,
     };
 };
 
@@ -250,9 +282,21 @@ fun sort_dedup_indices(src[bor]: vec[int]): vec[int] = {
     return out;
 };
 
-typ ScoreQuality: rec = {
-    score: int,
-    quality: Quality,
+pro append_atom_ci(out[mut, bor]: vec[u32], atom[bor]: Atom): non = {
+    var n: int = .len(atom.norm_cps);
+    var[mut] i: int = 0;
+    if (atom.ignore_case) {
+        while (i < n) {
+            out.push(atom.norm_cps[i]);
+            i = i + 1;
+        };
+    } else {
+        while (i < n) {
+            out.push(fold_cp_unicode(atom.norm_cps[i], true));
+            i = i + 1;
+        };
+    };
+    return;
 };
 
 fun classify_query_quality(
@@ -261,9 +305,9 @@ fun classify_query_quality(
     pos_clauses: int,
     single_ci: int,
     single_ai: int,
-    cfg: FuzzConfig,
+    multi_ci[bor]: vec[u32],
 ): Quality = {
-    if (q.empty or not q.has_positive or pos_clauses <= 0) {
+    if (q.empty or pos_clauses <= 0) {
         return Quality::Scattered;
     };
     if (pos_clauses == 1 and single_ci >= 0 and single_ai >= 0) {
@@ -273,12 +317,14 @@ fun classify_query_quality(
         var folded: vec[u32] = fold_cps_ci([bor]q.clauses[single_ci].atoms[single_ai].norm_cps);
         return classify_quality_cps(hay_ci, [bor]folded);
     };
-    var raw_ci: vec[u32] = normalize_needle_cps(q.raw, true, cfg.normalize_diacritics, cfg.max_needle_len);
-    return classify_quality_cps(hay_ci, [bor]raw_ci);
+    return classify_quality_cps(hay_ci, multi_ci);
 };
 
 // Evaluate score and 6-level Quality for haystack against Query without running DP traceback.
 pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[ScoreQuality] = {
+    if (q.disabled) {
+        return nil;
+    };
     if (q.empty) {
         return { score = 0, quality = Quality::Scattered };
     };
@@ -286,8 +332,10 @@ pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Que
     var cfg: FuzzConfig = m.cfg;
     var[mut] total: int = 0;
     var[mut] pos_clauses: int = 0;
+    var[mut] matched_needle_len: int = 0;
     var[mut] single_ci: int = -1;
     var[mut] single_ai: int = -1;
+    var[mut] multi_ci: vec[u32] = {};
     var cn: int = .len(q.clauses);
     var[mut] ci: int = 0;
     while (ci < cn) {
@@ -322,19 +370,26 @@ pro matcher_score_quality_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Que
         if (pos_matched) {
             total = total + best_pos;
             pos_clauses = pos_clauses + 1;
+            matched_needle_len = matched_needle_len + .len(q.clauses[ci].atoms[best_ai].norm_cps);
             if (pos_clauses == 1) {
                 single_ci = ci;
                 single_ai = best_ai;
+            } else {
+                if (pos_clauses == 2) {
+                    append_atom_ci([mut, bor]multi_ci, [bor]q.clauses[single_ci].atoms[single_ai]);
+                };
+                multi_ci.push(32);
+                append_atom_ci([mut, bor]multi_ci, [bor]q.clauses[ci].atoms[best_ai]);
             };
         } else if (not neg_matched) {
             return nil;
         };
         ci = ci + 1;
     };
-    if (q.has_positive) {
-        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, cfg.leftover_penalty_cap);
+    if (pos_clauses > 0) {
+        total = total - leftover_penalty(.len(m.hay_cps_ci), matched_needle_len, cfg.leftover_penalty_cap);
     };
-    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, cfg);
+    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, [bor]multi_ci);
     return { score = total, quality = qual };
 };
 
@@ -349,6 +404,9 @@ pro[exp] matcher_score_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
 
 // Match haystack against a pre-parsed extended Query, returning score, quality, char indices, and UTF-8 byte spans.
 pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query): opt[MatchResult] = {
+    if (q.disabled) {
+        return nil;
+    };
     if (q.empty) {
         return {
             score = 0,
@@ -362,8 +420,10 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
     var cfg: FuzzConfig = m.cfg;
     var[mut] total: int = 0;
     var[mut] pos_clauses: int = 0;
+    var[mut] matched_needle_len: int = 0;
     var[mut] single_ci: int = -1;
     var[mut] single_ai: int = -1;
+    var[mut] multi_ci: vec[u32] = {};
     var cn: int = .len(q.clauses);
     var[mut] ci: int = 0;
     while (ci < cn) {
@@ -405,9 +465,16 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
         if (pos_matched) {
             total = total + best_pos;
             pos_clauses = pos_clauses + 1;
+            matched_needle_len = matched_needle_len + .len(q.clauses[ci].atoms[best_ai].norm_cps);
             if (pos_clauses == 1) {
                 single_ci = ci;
                 single_ai = best_ai;
+            } else {
+                if (pos_clauses == 2) {
+                    append_atom_ci([mut, bor]multi_ci, [bor]q.clauses[single_ci].atoms[single_ai]);
+                };
+                multi_ci.push(32);
+                append_atom_ci([mut, bor]multi_ci, [bor]q.clauses[ci].atoms[best_ai]);
             };
             var[mut] k: int = 0;
             while (k < .len(best_idx)) {
@@ -419,12 +486,12 @@ pro[exp] matcher_match_query(m[mut, bor]: Matcher, haystack: str, q[bor]: Query)
         };
         ci = ci + 1;
     };
-    if (q.has_positive) {
-        total = total - leftover_penalty(.len(m.hay_cps_ci), q.total_needle_len, cfg.leftover_penalty_cap);
+    if (pos_clauses > 0) {
+        total = total - leftover_penalty(.len(m.hay_cps_ci), matched_needle_len, cfg.leftover_penalty_cap);
     };
     var unique_idx: vec[int] = sort_dedup_indices([bor]m.merged_indices);
     var spans: vec[MatchSpan] = matcher_indices_to_spans([bor]m, [bor]unique_idx);
-    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, cfg);
+    var qual: Quality = classify_query_quality([bor]m.hay_cps_ci, q, pos_clauses, single_ci, single_ai, [bor]multi_ci);
     return {
         score = total,
         quality = qual,

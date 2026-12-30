@@ -88,6 +88,7 @@ typ[exp] Query: rec = {
     has_positive: bol,
     total_needle_len: int,
     empty: bol,
+    disabled: bol,
 };
 
 typ[exp] MatchSpan: rec = {
