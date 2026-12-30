@@ -1,0 +1,479 @@
+// Optimal Smith-Waterman dual-matrix DP engine with 1D rolling score mode and 1-byte traceback.
+
+con TRACE_D_CONSEC: u8 = 1;
+con TRACE_D_GAP: u8 = 2;
+con TRACE_M_TAKE_D: u8 = 4;
+con TRACE_G_START: u8 = 8;
+
+// Map (row, col) in a DP table of given width to a flat array index.
+fun[exp] dp_cell_index(row: int, col: int, width: int): int = {
+    return row * width + col;
+};
+
+thm[exp] dp_cell_index_in_bounds(row: int, col: int, rows: int, width: int):
+0 <= row and row < rows and 0 <= col and col < width
+and rows * width <= 9223372036854775807
+-> 0 <= dp_cell_index(row, col, width) and dp_cell_index(row, col, width) < rows * width = prf {
+    fix h;
+    unf dp_cell_index;
+    ring;
+};
+
+pro reset_row_buf(buf[mut, bor]: vec[int], w: int, val: int): non = {
+    buf.clear();
+    var[mut] j: int = 0;
+    while (j < w) {
+        buf.push(val);
+        j = j + 1;
+    };
+    return;
+};
+
+pro sw_step_row_score(
+    row: int,
+    first_idx: int,
+    hay_cps[bor]: vec[u32],
+    bonuses[bor]: vec[int],
+    needle_ch: u32,
+    r_start: int,
+    d_end: int,
+    m_end: int,
+    cfg: FuzzConfig,
+    src_m[bor]: vec[int],
+    src_d[bor]: vec[int],
+    src_c[bor]: vec[int],
+    dst_m[mut, bor]: vec[int],
+    dst_d[mut, bor]: vec[int],
+    dst_c[mut, bor]: vec[int],
+): non = {
+    var[mut] cur_gap: int = SCORE_NEG_INF;
+    var[mut] prev_col_d: int = SCORE_NEG_INF;
+    var[mut] j: int = r_start;
+    while (j <= m_end) {
+        if (j > r_start) {
+            var[mut] from_d: int = SCORE_NEG_INF;
+            if (prev_col_d > SCORE_NEG_INF) {
+                from_d = prev_col_d - PENALTY_GAP_START;
+            };
+            var[mut] from_g: int = SCORE_NEG_INF;
+            if (cur_gap > SCORE_NEG_INF) {
+                from_g = cur_gap - PENALTY_GAP_EXTENSION;
+            };
+            cur_gap = max2_int(from_d, from_g);
+        };
+        var hi: int = first_idx + j;
+        var[mut] d_val: int = SCORE_NEG_INF;
+        var[mut] c_val: int = 0;
+        if (j <= d_end and hay_cps[hi] == needle_ch) {
+            var b: int = bonuses[hi];
+            if (row == 0) {
+                d_val = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                c_val = b;
+            } else {
+                var diag_d: int = src_d[j - 1];
+                var diag_m: int = src_m[j - 1];
+                var diag_c: int = src_c[j - 1];
+                var consec_b: int = max3_int(BONUS_CONSECUTIVE, diag_c, b);
+                var[mut] score_consec: int = SCORE_NEG_INF;
+                if (diag_d > SCORE_NEG_INF) {
+                    score_consec = diag_d + SCORE_MATCH + consec_b;
+                };
+                var[mut] score_gap: int = SCORE_NEG_INF;
+                if (diag_m > SCORE_NEG_INF) {
+                    score_gap = diag_m + SCORE_MATCH + b;
+                };
+                if (score_consec > SCORE_NEG_INF or score_gap > SCORE_NEG_INF) {
+                    if (score_consec >= score_gap) {
+                        d_val = score_consec;
+                        c_val = consec_b;
+                    } else {
+                        d_val = score_gap;
+                        c_val = b;
+                    };
+                };
+            };
+        };
+        dst_d[j] = d_val;
+        dst_c[j] = c_val;
+        if (d_val >= cur_gap) {
+            dst_m[j] = d_val;
+        } else {
+            dst_m[j] = cur_gap;
+        };
+        prev_col_d = d_val;
+        j = j + 1;
+    };
+    return;
+};
+
+pro sw_step_row_trace(
+    row: int,
+    w: int,
+    first_idx: int,
+    hay_cps[bor]: vec[u32],
+    bonuses[bor]: vec[int],
+    needle_ch: u32,
+    r_start: int,
+    d_end: int,
+    m_end: int,
+    cfg: FuzzConfig,
+    src_m[bor]: vec[int],
+    src_d[bor]: vec[int],
+    src_c[bor]: vec[int],
+    dst_m[mut, bor]: vec[int],
+    dst_d[mut, bor]: vec[int],
+    dst_c[mut, bor]: vec[int],
+    trace[mut, bor]: vec[u8],
+): non = {
+    var[mut] cur_gap: int = SCORE_NEG_INF;
+    var[mut] prev_col_d: int = SCORE_NEG_INF;
+    var[mut] j: int = r_start;
+    while (j <= m_end) {
+        var[mut] flags: int = 0;
+        if (j > r_start) {
+            var[mut] from_d: int = SCORE_NEG_INF;
+            if (prev_col_d > SCORE_NEG_INF) {
+                from_d = prev_col_d - PENALTY_GAP_START;
+            };
+            var[mut] from_g: int = SCORE_NEG_INF;
+            if (cur_gap > SCORE_NEG_INF) {
+                from_g = cur_gap - PENALTY_GAP_EXTENSION;
+            };
+            if (from_d >= from_g) {
+                cur_gap = from_d;
+                flags = .bit_or(flags, .widen(TRACE_G_START));
+            } else {
+                cur_gap = from_g;
+            };
+        };
+        var hi: int = first_idx + j;
+        var[mut] d_val: int = SCORE_NEG_INF;
+        var[mut] c_val: int = 0;
+        if (j <= d_end and hay_cps[hi] == needle_ch) {
+            var b: int = bonuses[hi];
+            if (row == 0) {
+                d_val = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                c_val = b;
+            } else {
+                var diag_d: int = src_d[j - 1];
+                var diag_m: int = src_m[j - 1];
+                var diag_c: int = src_c[j - 1];
+                var consec_b: int = max3_int(BONUS_CONSECUTIVE, diag_c, b);
+                var[mut] score_consec: int = SCORE_NEG_INF;
+                if (diag_d > SCORE_NEG_INF) {
+                    score_consec = diag_d + SCORE_MATCH + consec_b;
+                };
+                var[mut] score_gap: int = SCORE_NEG_INF;
+                if (diag_m > SCORE_NEG_INF) {
+                    score_gap = diag_m + SCORE_MATCH + b;
+                };
+                if (score_consec > SCORE_NEG_INF or score_gap > SCORE_NEG_INF) {
+                    if (score_consec >= score_gap) {
+                        d_val = score_consec;
+                        c_val = consec_b;
+                        flags = .bit_or(flags, .widen(TRACE_D_CONSEC));
+                    } else {
+                        d_val = score_gap;
+                        c_val = b;
+                        flags = .bit_or(flags, .widen(TRACE_D_GAP));
+                    };
+                };
+            };
+        };
+        dst_d[j] = d_val;
+        dst_c[j] = c_val;
+        if (d_val >= cur_gap) {
+            dst_m[j] = d_val;
+            flags = .bit_or(flags, .widen(TRACE_M_TAKE_D));
+        } else {
+            dst_m[j] = cur_gap;
+        };
+        trace[dp_cell_index(row, j, w)] = libunic::scalar::to_u8(flags);
+        prev_col_d = d_val;
+        j = j + 1;
+    };
+    return;
+};
+
+// Score-only rolling 1D Smith-Waterman DP over the prefiltered window.
+pro[exp] sw_score_only(
+    hay_cps[bor]: vec[u32],
+    bonuses[bor]: vec[int],
+    needle_cps[bor]: vec[u32],
+    bounds: WindowBounds,
+    first_pos[bor]: vec[int],
+    last_pos[bor]: vec[int],
+    cfg: FuzzConfig,
+    prev_m[mut, bor]: vec[int],
+    cur_m[mut, bor]: vec[int],
+    prev_d[mut, bor]: vec[int],
+    cur_d[mut, bor]: vec[int],
+    prev_c[mut, bor]: vec[int],
+    cur_c[mut, bor]: vec[int],
+): int = {
+    var m: int = .len(needle_cps);
+    if (not bounds.matched or m <= 0) {
+        return SCORE_NEG_INF;
+    };
+    var first_idx: int = bounds.first_idx;
+    var last_idx: int = bounds.last_idx;
+    var w: int = last_idx - first_idx + 1;
+    if (w <= 0) {
+        return SCORE_NEG_INF;
+    };
+    if (m == 1) {
+        var target: u32 = needle_cps[0];
+        var[mut] best_sc: int = SCORE_NEG_INF;
+        var[mut] j: int = 0;
+        while (j < w) {
+            var hi: int = first_idx + j;
+            if (hay_cps[hi] == target) {
+                var sc: int = SCORE_MATCH + bonuses[hi] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                if (sc > best_sc) {
+                    best_sc = sc;
+                };
+            };
+            j = j + 1;
+        };
+        return best_sc;
+    };
+    if (cfg.max_dp_cells <= 0 or m * w > cfg.max_dp_cells) {
+        var[mut] dummy: vec[int] = {};
+        return greedy_fallback_match(
+            hay_cps,
+            bonuses,
+            needle_cps,
+            first_idx,
+            last_idx,
+            cfg,
+            [mut, bor]dummy,
+            false
+        );
+    };
+    reset_row_buf(prev_m, w, SCORE_NEG_INF);
+    reset_row_buf(cur_m, w, SCORE_NEG_INF);
+    reset_row_buf(prev_d, w, SCORE_NEG_INF);
+    reset_row_buf(cur_d, w, SCORE_NEG_INF);
+    reset_row_buf(prev_c, w, 0);
+    reset_row_buf(cur_c, w, 0);
+
+    var[mut] row: int = 0;
+    while (row < m) {
+        var r_start: int = first_pos[row] - first_idx;
+        var d_end: int = last_pos[row] - first_idx;
+        var[mut] m_end: int = d_end;
+        if (row + 1 < m) {
+            m_end = last_pos[row + 1] - first_idx - 1;
+        };
+        if (row % 2 == 0) {
+            sw_step_row_score(
+                row, first_idx, hay_cps, bonuses, needle_cps[row],
+                r_start, d_end, m_end, cfg,
+                prev_m, prev_d, prev_c,
+                cur_m, cur_d, cur_c
+            );
+        } else {
+            sw_step_row_score(
+                row, first_idx, hay_cps, bonuses, needle_cps[row],
+                r_start, d_end, m_end, cfg,
+                cur_m, cur_d, cur_c,
+                prev_m, prev_d, prev_c
+            );
+        };
+        row = row + 1;
+    };
+
+    var last_start: int = first_pos[m - 1] - first_idx;
+    var last_end: int = last_pos[m - 1] - first_idx;
+    var[mut] best: int = SCORE_NEG_INF;
+    var[mut] j: int = last_start;
+    if ((m - 1) % 2 == 0) {
+        while (j <= last_end) {
+            if (cur_d[j] > best) { best = cur_d[j]; };
+            j = j + 1;
+        };
+    } else {
+        while (j <= last_end) {
+            if (prev_d[j] > best) { best = prev_d[j]; };
+            j = j + 1;
+        };
+    };
+    return best;
+};
+
+// Optimal Smith-Waterman DP with 1-byte-per-cell traceback returning matched haystack indices.
+pro[exp] sw_score_and_indices(
+    hay_cps[bor]: vec[u32],
+    bonuses[bor]: vec[int],
+    needle_cps[bor]: vec[u32],
+    bounds: WindowBounds,
+    first_pos[bor]: vec[int],
+    last_pos[bor]: vec[int],
+    cfg: FuzzConfig,
+    prev_m[mut, bor]: vec[int],
+    cur_m[mut, bor]: vec[int],
+    prev_d[mut, bor]: vec[int],
+    cur_d[mut, bor]: vec[int],
+    prev_c[mut, bor]: vec[int],
+    cur_c[mut, bor]: vec[int],
+    trace[mut, bor]: vec[u8],
+    out_indices[mut, bor]: vec[int],
+): int = {
+    out_indices.clear();
+    var m: int = .len(needle_cps);
+    if (not bounds.matched or m <= 0) {
+        return SCORE_NEG_INF;
+    };
+    var first_idx: int = bounds.first_idx;
+    var last_idx: int = bounds.last_idx;
+    var w: int = last_idx - first_idx + 1;
+    if (w <= 0) {
+        return SCORE_NEG_INF;
+    };
+    if (m == 1) {
+        var target: u32 = needle_cps[0];
+        var[mut] best_sc: int = SCORE_NEG_INF;
+        var[mut] best_hi: int = -1;
+        var[mut] j: int = 0;
+        while (j < w) {
+            var hi: int = first_idx + j;
+            if (hay_cps[hi] == target) {
+                var sc: int = SCORE_MATCH + bonuses[hi] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(hi, cfg.prefer_prefix);
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_hi = hi;
+                };
+            };
+            j = j + 1;
+        };
+        if (best_hi >= 0) {
+            out_indices.push(best_hi);
+        };
+        return best_sc;
+    };
+    if (cfg.max_dp_cells <= 0 or m * w > cfg.max_dp_cells) {
+        return greedy_fallback_match(
+            hay_cps,
+            bonuses,
+            needle_cps,
+            first_idx,
+            last_idx,
+            cfg,
+            out_indices,
+            true
+        );
+    };
+    reset_row_buf(prev_m, w, SCORE_NEG_INF);
+    reset_row_buf(cur_m, w, SCORE_NEG_INF);
+    reset_row_buf(prev_d, w, SCORE_NEG_INF);
+    reset_row_buf(cur_d, w, SCORE_NEG_INF);
+    reset_row_buf(prev_c, w, 0);
+    reset_row_buf(cur_c, w, 0);
+
+    var total_cells: int = m * w;
+    trace.clear();
+    var[mut] fill_idx: int = 0;
+    while (fill_idx < total_cells) {
+        trace.push(0);
+        fill_idx = fill_idx + 1;
+    };
+
+    var[mut] row: int = 0;
+    while (row < m) {
+        var r_start: int = first_pos[row] - first_idx;
+        var d_end: int = last_pos[row] - first_idx;
+        var[mut] m_end: int = d_end;
+        if (row + 1 < m) {
+            m_end = last_pos[row + 1] - first_idx - 1;
+        };
+        if (row % 2 == 0) {
+            sw_step_row_trace(
+                row, w, first_idx, hay_cps, bonuses, needle_cps[row],
+                r_start, d_end, m_end, cfg,
+                prev_m, prev_d, prev_c,
+                cur_m, cur_d, cur_c,
+                trace
+            );
+        } else {
+            sw_step_row_trace(
+                row, w, first_idx, hay_cps, bonuses, needle_cps[row],
+                r_start, d_end, m_end, cfg,
+                cur_m, cur_d, cur_c,
+                prev_m, prev_d, prev_c,
+                trace
+            );
+        };
+        row = row + 1;
+    };
+
+    var last_start: int = first_pos[m - 1] - first_idx;
+    var last_end: int = last_pos[m - 1] - first_idx;
+    var[mut] best: int = SCORE_NEG_INF;
+    var[mut] best_j: int = -1;
+    var[mut] j: int = last_start;
+    if ((m - 1) % 2 == 0) {
+        while (j <= last_end) {
+            if (cur_d[j] > best) {
+                best = cur_d[j];
+                best_j = j;
+            };
+            j = j + 1;
+        };
+    } else {
+        while (j <= last_end) {
+            if (prev_d[j] > best) {
+                best = prev_d[j];
+                best_j = j;
+            };
+            j = j + 1;
+        };
+    };
+    if (best <= SCORE_NEG_INF or best_j < 0) {
+        return SCORE_NEG_INF;
+    };
+
+    // Traceback modes: 0 = D (match), 1 = M (best), 2 = G (gap).
+    var[mut] rev: vec[int] = {};
+    var[mut] ti: int = m - 1;
+    var[mut] tj: int = best_j;
+    var[mut] mode: int = 0;
+    while (ti >= 0 and tj >= 0) {
+        var flags: int = .widen(trace[dp_cell_index(ti, tj, w)]);
+        if (mode == 0) {
+            rev.push(first_idx + tj);
+            if (ti == 0) {
+                break;
+            };
+            if (.bit_and(flags, .widen(TRACE_D_CONSEC)) != 0) {
+                ti = ti - 1;
+                tj = tj - 1;
+                mode = 0;
+            } else {
+                ti = ti - 1;
+                tj = tj - 1;
+                mode = 1;
+            };
+        } else if (mode == 1) {
+            if (.bit_and(flags, .widen(TRACE_M_TAKE_D)) != 0) {
+                mode = 0;
+            } else {
+                mode = 2;
+            };
+        } else {
+            if (.bit_and(flags, .widen(TRACE_G_START)) != 0) {
+                tj = tj - 1;
+                mode = 0;
+            } else {
+                tj = tj - 1;
+                mode = 2;
+            };
+        };
+    };
+
+    var[mut] rk: int = .len(rev) - 1;
+    while (rk >= 0) {
+        out_indices.push(rev[rk]);
+        rk = rk - 1;
+    };
+    return best;
+};

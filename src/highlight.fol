@@ -1,0 +1,209 @@
+// UTF-8 highlight span validation, coalescing, index mapping, and segment splitting.
+
+// Report whether a span is non-empty and within [0, byte_len].
+fun[exp] span_is_valid(sp: MatchSpan, byte_len: int): bol = {
+    return sp.byte_start >= 0 and sp.byte_start < sp.byte_end and sp.byte_end <= byte_len;
+};
+
+fun span_less(a: MatchSpan, b: MatchSpan): bol = {
+    if (a.byte_start != b.byte_start) {
+        return a.byte_start < b.byte_start;
+    };
+    return a.byte_end < b.byte_end;
+};
+
+// Sort and coalesce overlapping or adjacent non-empty MatchSpans.
+fun[exp] merge_spans(spans[bor]: vec[MatchSpan]): vec[MatchSpan] = {
+    var n: int = .len(spans);
+    var[mut] valid: vec[MatchSpan] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var sp: MatchSpan = spans[i];
+        if (sp.byte_start >= 0 and sp.byte_start < sp.byte_end) {
+            valid.push(sp);
+        };
+        i = i + 1;
+    };
+    var vn: int = .len(valid);
+    if (vn <= 1) {
+        return valid;
+    };
+    i = 1;
+    while (i < vn) {
+        var key: MatchSpan = valid[i];
+        var[mut] j: int = i - 1;
+        while (j >= 0 and span_less(key, valid[j])) {
+            valid[j + 1] = valid[j];
+            j = j - 1;
+        };
+        valid[j + 1] = key;
+        i = i + 1;
+    };
+
+    var[mut] out: vec[MatchSpan] = {};
+    var[mut] cur: MatchSpan = valid[0];
+    i = 1;
+    while (i < vn) {
+        var nxt: MatchSpan = valid[i];
+        if (nxt.byte_start <= cur.byte_end) {
+            var[mut] new_be: int = cur.byte_end;
+            if (nxt.byte_end > new_be) { new_be = nxt.byte_end; };
+            var[mut] new_cs: int = cur.char_start;
+            if (nxt.char_start < new_cs) { new_cs = nxt.char_start; };
+            var[mut] new_ce: int = cur.char_end;
+            if (nxt.char_end > new_ce) { new_ce = nxt.char_end; };
+            cur = {
+                byte_start = cur.byte_start,
+                byte_end = new_be,
+                char_start = new_cs,
+                char_end = new_ce,
+            };
+        } else {
+            out.push(cur);
+            cur = nxt;
+        };
+        i = i + 1;
+    };
+    out.push(cur);
+    return out;
+};
+
+// Map matched normalized-char indices to sorted, coalesced UTF-8 byte spans.
+fun[exp] indices_to_byte_spans(
+    indices[bor]: vec[int],
+    byte_starts[bor]: vec[int],
+    byte_ends[bor]: vec[int],
+): vec[MatchSpan] = {
+    var lim: int = .len(byte_starts);
+    var elen: int = .len(byte_ends);
+    var[mut] bound: int = lim;
+    if (elen < bound) { bound = elen; };
+    var n: int = .len(indices);
+    var[mut] sorted: vec[int] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var idx: int = indices[i];
+        if (idx >= 0 and idx < bound) {
+            sorted.push(idx);
+        };
+        i = i + 1;
+    };
+    var sn: int = .len(sorted);
+    if (sn == 0) {
+        return {};
+    };
+    i = 1;
+    while (i < sn) {
+        var key: int = sorted[i];
+        var[mut] j: int = i - 1;
+        while (j >= 0 and sorted[j] > key) {
+            sorted[j + 1] = sorted[j];
+            j = j - 1;
+        };
+        sorted[j + 1] = key;
+        i = i + 1;
+    };
+
+    var[mut] out: vec[MatchSpan] = {};
+    var[mut] prev_ci: int = -1;
+    i = 0;
+    while (i < sn) {
+        var ci: int = sorted[i];
+        if (ci != prev_ci) {
+            prev_ci = ci;
+            var bs: int = byte_starts[ci];
+            var be: int = byte_ends[ci];
+            if (bs >= 0 and bs < be) {
+                var olen: int = .len(out);
+                if (olen > 0 and bs <= out[olen - 1].byte_end) {
+                    var prev_sp: MatchSpan = out[olen - 1];
+                    var[mut] new_be: int = prev_sp.byte_end;
+                    if (be > new_be) { new_be = be; };
+                    var[mut] new_ce: int = prev_sp.char_end;
+                    if (ci + 1 > new_ce) { new_ce = ci + 1; };
+                    out[olen - 1] = {
+                        byte_start = prev_sp.byte_start,
+                        byte_end = new_be,
+                        char_start = prev_sp.char_start,
+                        char_end = new_ce,
+                    };
+                } else {
+                    out.push({
+                        byte_start = bs,
+                        byte_end = be,
+                        char_start = ci,
+                        char_end = ci + 1,
+                    });
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+// Split text into alternating unmatched and matched UTF-8 segments covering text completely.
+fun[exp] split_highlight_segments(text: str, spans[bor]: vec[MatchSpan]): vec[HighlightSegment] = {
+    var raw: vec[u8] = .str_bytes(text);
+    var n: int = .len(raw);
+    if (n == 0) {
+        return {};
+    };
+    var[mut] checked: vec[MatchSpan] = {};
+    var sn: int = .len(spans);
+    var[mut] i: int = 0;
+    while (i < sn) {
+        var sp: MatchSpan = spans[i];
+        var[mut] s: int = sp.byte_start;
+        var[mut] e: int = sp.byte_end;
+        if (s < 0) { s = 0; };
+        if (e > n) { e = n; };
+        if (
+            s < e
+            and libunic::utf8::is_char_boundary([bor]raw, s)
+            and libunic::utf8::is_char_boundary([bor]raw, e)
+        ) {
+            checked.push({
+                byte_start = s,
+                byte_end = e,
+                char_start = sp.char_start,
+                char_end = sp.char_end,
+            });
+        };
+        i = i + 1;
+    };
+
+    var merged: vec[MatchSpan] = merge_spans([bor]checked);
+    var mn: int = .len(merged);
+    var[mut] segs: vec[HighlightSegment] = {};
+    var[mut] cursor: int = 0;
+    i = 0;
+    while (i < mn) {
+        var msp: MatchSpan = merged[i];
+        if (msp.byte_start > cursor) {
+            segs.push({
+                text = std::strn::sub(text, cursor, msp.byte_start - cursor),
+                matched = false,
+                byte_start = cursor,
+                byte_end = msp.byte_start,
+            });
+        };
+        segs.push({
+            text = std::strn::sub(text, msp.byte_start, msp.byte_end - msp.byte_start),
+            matched = true,
+            byte_start = msp.byte_start,
+            byte_end = msp.byte_end,
+        });
+        cursor = msp.byte_end;
+        i = i + 1;
+    };
+    if (cursor < n) {
+        segs.push({
+            text = std::strn::sub(text, cursor, n - cursor),
+            matched = false,
+            byte_start = cursor,
+            byte_end = n,
+        });
+    };
+    return segs;
+};

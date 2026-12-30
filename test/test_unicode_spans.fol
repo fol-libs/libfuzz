@@ -1,0 +1,246 @@
+// Tests for M2: UTF-8 byte-span integrity (NFC, NFD, CJK, emoji, malformed UTF-8) and highlight helpers.
+
+pro[] test_prep_unicode_bytes(
+    raw[bor]: vec[u8],
+    cfg: libfuzz::FuzzConfig,
+    cps[mut, bor]: vec[u32],
+    byte_starts[mut, bor]: vec[int],
+    byte_ends[mut, bor]: vec[int],
+    bonuses[mut, bor]: vec[int],
+): non = {
+    cps.clear();
+    byte_starts.clear();
+    byte_ends.clear();
+    bonuses.clear();
+    var[mut] classes: vec[u8] = {};
+    var[mut] dbuf: vec[u32] = {};
+    var n: int = .len(raw);
+    var[mut] pos: int = 0;
+    while (pos < n) {
+        var step: libunic::utf8::Utf8Step = libunic::utf8::decode_at(raw, pos);
+        var slen: int = step.len;
+        var[mut] adv: int = slen;
+        if (adv <= 0) { adv = 1; };
+        var cp: u32 = step.cp;
+        if (
+            cfg.normalize_diacritics
+            and .len(cps) > 0
+            and libunic::props::is_mark_nonspacing_or_enclosing(cp)
+        ) {
+            byte_ends[.len(byte_ends) - 1] = pos + adv;
+        } else {
+            var norm: u32 = libfuzz::normalize_cp_into([mut, bor]dbuf, cp, true, cfg.normalize_diacritics);
+            cps.push(norm);
+            byte_starts.push(pos);
+            byte_ends.push(pos + adv);
+            classes.push(libfuzz::classify_cp(cp));
+        };
+        pos = pos + adv;
+    };
+    var[mut] prev_cl: u8 = libfuzz::CC_WHITE;
+    var[mut] i: int = 0;
+    while (i < .len(cps)) {
+        bonuses.push(libfuzz::bonus_for(prev_cl, classes[i], cfg.scheme));
+        prev_cl = classes[i];
+        i = i + 1;
+    };
+    return;
+};
+
+pro[] test_unicode_sw_spans(
+    hay_str: str,
+    needle_str: str,
+    cfg: libfuzz::FuzzConfig,
+): vec[libfuzz::MatchSpan] = {
+    var hay_raw: vec[u8] = .str_bytes(hay_str);
+    var ned_raw: vec[u8] = .str_bytes(needle_str);
+    var[mut] hay_cps: vec[u32] = {};
+    var[mut] bs: vec[int] = {};
+    var[mut] be: vec[int] = {};
+    var[mut] bonuses: vec[int] = {};
+    test_prep_unicode_bytes([bor]hay_raw, cfg, [mut, bor]hay_cps, [mut, bor]bs, [mut, bor]be, [mut, bor]bonuses);
+
+    var[mut] ned_cps: vec[u32] = {};
+    var[mut] nbs: vec[int] = {};
+    var[mut] nbe: vec[int] = {};
+    var[mut] nbon: vec[int] = {};
+    test_prep_unicode_bytes([bor]ned_raw, cfg, [mut, bor]ned_cps, [mut, bor]nbs, [mut, bor]nbe, [mut, bor]nbon);
+
+    var[mut] fp: vec[int] = {};
+    var[mut] lp: vec[int] = {};
+    var bounds: libfuzz::WindowBounds = libfuzz::compute_window_bounds(
+        [bor]hay_cps, [bor]ned_cps, [mut, bor]fp, [mut, bor]lp
+    );
+    if (not bounds.matched) { return {}; };
+
+    var[mut] pm: vec[int] = {};
+    var[mut] cm: vec[int] = {};
+    var[mut] pd: vec[int] = {};
+    var[mut] cd: vec[int] = {};
+    var[mut] pc: vec[int] = {};
+    var[mut] cc: vec[int] = {};
+    var[mut] trace: vec[u8] = {};
+    var[mut] out_idx: vec[int] = {};
+    var _sc: int = libfuzz::sw_score_and_indices(
+        [bor]hay_cps, [bor]bonuses, [bor]ned_cps, bounds,
+        [bor]fp, [bor]lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc,
+        [mut, bor]trace, [mut, bor]out_idx
+    );
+    return libfuzz::indices_to_byte_spans([bor]out_idx, [bor]bs, [bor]be);
+};
+
+fun[] concat_segments(segs[bor]: vec[libfuzz::HighlightSegment]): str = {
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    while (i < .len(segs)) {
+        out = out + segs[i].text;
+        i = i + 1;
+    };
+    return out;
+};
+
+pro[] run_unicode_spans_tests(): int = {
+    var[mut] bad: int = 0;
+    var cfg: libfuzz::FuzzConfig = libfuzz::config_default();
+
+    // 1. Precomposed NFC ("café au lait" for "cafe" -> byte span [0..5]).
+    var nfc: str = "café au lait";
+    var sp_nfc: vec[libfuzz::MatchSpan] = test_unicode_sw_spans(nfc, "cafe", cfg);
+    var seg_nfc: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(nfc, [bor]sp_nfc);
+    bad = bad + expect_true(
+        "NFC café matches cafe with byte span [0..5] and exact round-trip",
+        .len(sp_nfc) == 1
+        and sp_nfc[0].byte_start == 0
+        and sp_nfc[0].byte_end == 5
+        and .len(seg_nfc) == 2
+        and seg_nfc[0].matched
+        and seg_nfc[0].text == "café"
+        and not seg_nfc[1].matched
+        and seg_nfc[1].text == " au lait"
+        and concat_segments([bor]seg_nfc) == nfc
+    );
+
+    // 2. Decomposed NFD ("cafe\u0301 au lait" for "cafe" -> byte span [0..6] keeping combining accent attached).
+    var nfd: str = "café au lait";
+    var sp_nfd: vec[libfuzz::MatchSpan] = test_unicode_sw_spans(nfd, "cafe", cfg);
+    var seg_nfd: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(nfd, [bor]sp_nfd);
+    bad = bad + expect_true(
+        "NFD cafe+combining_acute matches cafe with byte span [0..6] and exact round-trip",
+        .len(nfd) == 14
+        and .len(sp_nfd) == 1
+        and sp_nfd[0].byte_start == 0
+        and sp_nfd[0].byte_end == 6
+        and .len(seg_nfd) == 2
+        and seg_nfd[0].matched
+        and seg_nfd[0].text == "café"
+        and concat_segments([bor]seg_nfd) == nfd
+    );
+
+    // 3. CJK 3-byte scalars ("東京タワー" for "東タ" -> [0..3], [6..9]).
+    var cjk: str = "東京タワー";
+    var sp_cjk: vec[libfuzz::MatchSpan] = test_unicode_sw_spans(cjk, "東タ", cfg);
+    var seg_cjk: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(cjk, [bor]sp_cjk);
+    bad = bad + expect_true(
+        "CJK 3-byte UTF-8 boundaries and highlight segment round-trip",
+        .len(sp_cjk) == 2
+        and sp_cjk[0].byte_start == 0 and sp_cjk[0].byte_end == 3
+        and sp_cjk[1].byte_start == 6 and sp_cjk[1].byte_end == 9
+        and concat_segments([bor]seg_cjk) == cjk
+    );
+
+    // 4. 4-byte emoji scalars ("🚀 rocket 🔥" for "🚀r" -> [0..4], [5..6]).
+    var emoji: str = "🚀 rocket 🔥";
+    var sp_em: vec[libfuzz::MatchSpan] = test_unicode_sw_spans(emoji, "🚀r", cfg);
+    var seg_em: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(emoji, [bor]sp_em);
+    bad = bad + expect_true(
+        "4-byte emoji UTF-8 boundaries and round-trip",
+        .len(sp_em) == 2
+        and sp_em[0].byte_start == 0 and sp_em[0].byte_end == 4
+        and sp_em[1].byte_start == 5 and sp_em[1].byte_end == 6
+        and concat_segments([bor]seg_em) == emoji
+    );
+
+    // 5. Case + diacritic folding ("ÜBER" for "uber" -> single full span [0..5]).
+    var uber: str = "ÜBER";
+    var sp_ub: vec[libfuzz::MatchSpan] = test_unicode_sw_spans(uber, "uber", cfg);
+    var seg_ub: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments(uber, [bor]sp_ub);
+    bad = bad + expect_true(
+        "Unicode case+diacritic folding ÜBER matches uber with full span",
+        .len(sp_ub) == 1
+        and sp_ub[0].byte_start == 0 and sp_ub[0].byte_end == 5
+        and .len(seg_ub) == 1 and seg_ub[0].matched and seg_ub[0].text == uber
+    );
+
+    // 6. Malformed UTF-8 byte sequence decodes lossily without panic or out-of-bounds span.
+    var bad_bytes: vec[u8] = { 255, 195, 97, 98, 99, 128 };
+    var[mut] m_cps: vec[u32] = {};
+    var[mut] m_bs: vec[int] = {};
+    var[mut] m_be: vec[int] = {};
+    var[mut] m_bon: vec[int] = {};
+    test_prep_unicode_bytes([bor]bad_bytes, cfg, [mut, bor]m_cps, [mut, bor]m_bs, [mut, bor]m_be, [mut, bor]m_bon);
+    var ned_abc: vec[u32] = test_ascii_needle("abc");
+    var[mut] fp: vec[int] = {};
+    var[mut] lp: vec[int] = {};
+    var mb: libfuzz::WindowBounds = libfuzz::compute_window_bounds([bor]m_cps, [bor]ned_abc, [mut, bor]fp, [mut, bor]lp);
+    var[mut] pm: vec[int] = {};
+    var[mut] cm: vec[int] = {};
+    var[mut] pd: vec[int] = {};
+    var[mut] cd: vec[int] = {};
+    var[mut] pc: vec[int] = {};
+    var[mut] cc: vec[int] = {};
+    var[mut] tr: vec[u8] = {};
+    var[mut] midx: vec[int] = {};
+    var msc: int = libfuzz::sw_score_and_indices(
+        [bor]m_cps, [bor]m_bon, [bor]ned_abc, mb,
+        [bor]fp, [bor]lp, cfg,
+        [mut, bor]pm, [mut, bor]cm, [mut, bor]pd, [mut, bor]cd, [mut, bor]pc, [mut, bor]cc,
+        [mut, bor]tr, [mut, bor]midx
+    );
+    var mspans: vec[libfuzz::MatchSpan] = libfuzz::indices_to_byte_spans([bor]midx, [bor]m_bs, [bor]m_be);
+    bad = bad + expect_true(
+        "malformed UTF-8 bytes match valid ASCII payload with in-bounds span",
+        mb.matched and msc > 0
+        and .len(mspans) == 1
+        and libfuzz::span_is_valid(mspans[0], .len(bad_bytes))
+        and mspans[0].byte_start == 2 and mspans[0].byte_end == 5
+    );
+
+    // 7. merge_spans handles unsorted, overlapping, adjacent, and invalid spans.
+    var raw_spans: vec[libfuzz::MatchSpan] = {
+        { byte_start = 5, byte_end = 8, char_start = 5, char_end = 8 },
+        { byte_start = 3, byte_end = 3, char_start = 3, char_end = 3 },
+        { byte_start = -1, byte_end = 2, char_start = 0, char_end = 2 },
+        { byte_start = 1, byte_end = 3, char_start = 1, char_end = 3 },
+        { byte_start = 3, byte_end = 6, char_start = 3, char_end = 6 },
+        { byte_start = 10, byte_end = 12, char_start = 10, char_end = 12 },
+    };
+    var merged: vec[libfuzz::MatchSpan] = libfuzz::merge_spans([bor]raw_spans);
+    bad = bad + expect_true(
+        "merge_spans sorts, filters invalid, and coalesces adjacent/overlapping spans",
+        .len(merged) == 2
+        and merged[0].byte_start == 1 and merged[0].byte_end == 8
+        and merged[1].byte_start == 10 and merged[1].byte_end == 12
+    );
+
+    // 8. split_highlight_segments handles empty string, OOB spans, and mid-UTF-8 spans safely.
+    var empty_sp: vec[libfuzz::MatchSpan] = {};
+    var seg_empty: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments("", [bor]empty_sp);
+    var bad_manual: vec[libfuzz::MatchSpan] = {
+        { byte_start = 1, byte_end = 4, char_start = 0, char_end = 1 },
+        { byte_start = 100, byte_end = 200, char_start = 0, char_end = 1 },
+    };
+    var seg_guard: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments("café", [bor]bad_manual);
+    var clamped_manual: vec[libfuzz::MatchSpan] = {
+        { byte_start = -5, byte_end = 99, char_start = 0, char_end = 4 },
+    };
+    var seg_clamp: vec[libfuzz::HighlightSegment] = libfuzz::split_highlight_segments("café", [bor]clamped_manual);
+    bad = bad + expect_true(
+        "split_highlight_segments rejects mid-UTF-8 spans, clamps full spans, and preserves exact text",
+        .len(seg_empty) == 0
+        and .len(seg_guard) == 1 and not seg_guard[0].matched and seg_guard[0].text == "café"
+        and .len(seg_clamp) == 1 and seg_clamp[0].matched and seg_clamp[0].text == "café"
+    );
+
+    return bad;
+};

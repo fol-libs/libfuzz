@@ -1,0 +1,183 @@
+// O(N) forward/backward subsequence prefilter, per-row bounds, and greedy fallback scorer.
+
+typ[exp] WindowBounds: rec = {
+    matched: bol,
+    first_idx: int,
+    last_idx: int,
+};
+
+// Compute tight per-needle-character alignment window bounds via forward and backward scans.
+pro[exp] compute_window_bounds(
+    hay_cps[bor]: vec[u32],
+    needle_cps[bor]: vec[u32],
+    first_pos[mut, bor]: vec[int],
+    last_pos[mut, bor]: vec[int],
+): WindowBounds = {
+    first_pos.clear();
+    last_pos.clear();
+    var h_len: int = .len(hay_cps);
+    var n_len: int = .len(needle_cps);
+    if (n_len <= 0 or h_len <= 0 or n_len > h_len) {
+        return { matched = false, first_idx = 0, last_idx = 0 };
+    };
+    var[mut] ni: int = 0;
+    var[mut] hi: int = 0;
+    while (hi < h_len and ni < n_len) {
+        if (hay_cps[hi] == needle_cps[ni]) {
+            first_pos.push(hi);
+            ni = ni + 1;
+        };
+        hi = hi + 1;
+    };
+    if (ni < n_len) {
+        return { matched = false, first_idx = 0, last_idx = 0 };
+    };
+    var first_idx: int = first_pos[0];
+    var[mut] k: int = 0;
+    while (k < n_len) {
+        last_pos.push(0);
+        k = k + 1;
+    };
+    ni = n_len - 1;
+    hi = h_len - 1;
+    while (hi >= first_idx and ni >= 0) {
+        if (hay_cps[hi] == needle_cps[ni]) {
+            last_pos[ni] = hi;
+            ni = ni - 1;
+        };
+        hi = hi - 1;
+    };
+    return { matched = true, first_idx = first_idx, last_idx = last_pos[n_len - 1] };
+};
+
+// Check whether needle_cps is a subsequence of hay_cps in a single linear pass.
+fun[exp] is_subsequence_cps(hay_cps[bor]: vec[u32], needle_cps[bor]: vec[u32]): bol = {
+    var n_len: int = .len(needle_cps);
+    if (n_len <= 0) { return true; };
+    var h_len: int = .len(hay_cps);
+    if (n_len > h_len) { return false; };
+    var[mut] ni: int = 0;
+    var[mut] hi: int = 0;
+    while (hi < h_len and ni < n_len) {
+        if (hay_cps[hi] == needle_cps[ni]) {
+            ni = ni + 1;
+        };
+        hi = hi + 1;
+    };
+    return ni == n_len;
+};
+
+fun max2_int(a: int, b: int): int = {
+    if (a >= b) { return a; };
+    return b;
+};
+
+fun max3_int(a: int, b: int, c: int): int = {
+    return max2_int(a, max2_int(b, c));
+};
+
+fun prefix_bonus_at(idx: int, prefer_prefix: bol): int = {
+    if (prefer_prefix and idx >= 0 and idx < BONUS_PREFIX_MAX) {
+        return BONUS_PREFIX_MAX - idx;
+    };
+    return 0;
+};
+
+// O(N) boundary-preferring greedy subsequence scorer used when DP cell budget is exceeded.
+pro[exp] greedy_fallback_match(
+    hay_cps[bor]: vec[u32],
+    bonuses[bor]: vec[int],
+    needle_cps[bor]: vec[u32],
+    first_idx: int,
+    last_idx: int,
+    cfg: FuzzConfig,
+    out_indices[mut, bor]: vec[int],
+    collect_indices: bol,
+): int = {
+    if (collect_indices) {
+        out_indices.clear();
+    };
+    var h_len: int = .len(hay_cps);
+    var n_len: int = .len(needle_cps);
+    if (n_len <= 0 or h_len <= 0 or first_idx < 0 or last_idx >= h_len or first_idx > last_idx) {
+        return SCORE_NEG_INF;
+    };
+    var[mut] max_pos: vec[int] = {};
+    var[mut] k: int = 0;
+    while (k < n_len) {
+        max_pos.push(0);
+        k = k + 1;
+    };
+    var[mut] ni: int = n_len - 1;
+    var[mut] hi: int = last_idx;
+    while (hi >= first_idx and ni >= 0) {
+        if (hay_cps[hi] == needle_cps[ni]) {
+            max_pos[ni] = hi;
+            ni = ni - 1;
+        };
+        hi = hi - 1;
+    };
+    if (ni >= 0) {
+        return SCORE_NEG_INF;
+    };
+
+    var[mut] total: int = 0;
+    var[mut] prev_match: int = -1;
+    var[mut] consec: int = 0;
+    var[mut] search_start: int = first_idx;
+    ni = 0;
+    while (ni < n_len) {
+        var target: u32 = needle_cps[ni];
+        var lim: int = max_pos[ni];
+        var[mut] p: int = search_start;
+        var[mut] first_hit: int = -1;
+        while (p <= lim) {
+            if (hay_cps[p] == target) {
+                first_hit = p;
+                break;
+            };
+            p = p + 1;
+        };
+        if (first_hit < 0) {
+            if (collect_indices) { out_indices.clear(); };
+            return SCORE_NEG_INF;
+        };
+        var[mut] scan_end: int = first_hit + 16;
+        if (scan_end > lim) { scan_end = lim; };
+        var[mut] best_p: int = first_hit;
+        var[mut] best_delta: int = SCORE_NEG_INF;
+        var[mut] best_consec: int = 0;
+        p = first_hit;
+        while (p <= scan_end) {
+            if (hay_cps[p] == target) {
+                var[mut] delta: int = 0;
+                var[mut] next_c: int = bonuses[p];
+                if (ni == 0) {
+                    delta = SCORE_MATCH + bonuses[p] * BONUS_FIRST_CHAR_MULTIPLIER + prefix_bonus_at(p, cfg.prefer_prefix);
+                } else if (p == prev_match + 1) {
+                    next_c = max3_int(BONUS_CONSECUTIVE, consec, bonuses[p]);
+                    delta = SCORE_MATCH + next_c;
+                } else {
+                    var gap: int = p - prev_match - 1;
+                    var pen: int = PENALTY_GAP_START + (gap - 1) * PENALTY_GAP_EXTENSION;
+                    delta = SCORE_MATCH + bonuses[p] - pen;
+                };
+                if (delta > best_delta) {
+                    best_delta = delta;
+                    best_p = p;
+                    best_consec = next_c;
+                };
+            };
+            p = p + 1;
+        };
+        total = total + best_delta;
+        prev_match = best_p;
+        consec = best_consec;
+        search_start = best_p + 1;
+        if (collect_indices) {
+            out_indices.push(best_p);
+        };
+        ni = ni + 1;
+    };
+    return total;
+};
