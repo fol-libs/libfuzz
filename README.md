@@ -1,6 +1,6 @@
 # libfuzz
 
-A pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, `kind = "lib"`) Unicode-aware fuzzy matching, optimal Smith-Waterman scoring, extended query parsing, 4-tier completion escalation, frecency ranking, and UTF-8 highlight span library.
+A pure-FOL (`fol` 0.11.1 or newer, `fol_model = "memo"`, `kind = "lib"`) Unicode-aware fuzzy matching, optimal Smith-Waterman scoring, extended query parsing, 4-tier completion escalation, frecency ranking, and UTF-8 highlight span library.
 
 ## Features
 

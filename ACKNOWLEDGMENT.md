@@ -1,6 +1,6 @@
 # Acknowledgments
 
-`libfuzz` is a pure-FOL (`fol 0.8.x`) fuzzy matching, extended query parsing, completion escalation, and ranking library. Its algorithms, scoring weights, and ranking ergonomics build directly on the design of the following upstream open-source projects:
+`libfuzz` is a pure-FOL (`fol` 0.11.1 or newer) fuzzy matching, extended query parsing, completion escalation, and ranking library. Its algorithms, scoring weights, and ranking ergonomics build directly on the design of the following upstream open-source projects:
 
 ## [`helix-editor/nucleo`](https://github.com/helix-editor/nucleo) (`nucleo-matcher`)
 - Optimal dual-matrix Smith-Waterman dynamic programming architecture and core scoring weights (`SCORE_MATCH = 16`, `PENALTY_GAP_START = 3`, `PENALTY_GAP_EXTENSION = 1`, `BONUS_BOUNDARY = 8`, `BONUS_CONSECUTIVE = 4`).

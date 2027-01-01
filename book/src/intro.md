@@ -1,6 +1,6 @@
 # Introduction
 
-`libfuzz` is a pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, `kind = "lib"`) fuzzy matching, extended query parsing, completion escalation, and ranking library with only `std` and `libunic@v0.1.0` as dependencies.
+`libfuzz` is a pure-FOL (`fol` 0.11.1 or newer, `fol_model = "memo"`, `kind = "lib"`) fuzzy matching, extended query parsing, completion escalation, and ranking library with only `std` and `libunic@v0.1.0` as dependencies.
 
 ## Design Goals
 
