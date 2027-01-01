@@ -20,5 +20,5 @@
 - 4-tier first-non-empty-wins completion escalation (`Exact` -> `CaseFold` -> `Piece` -> `Fuzzy`), `MatchPreset` (`Off`, `Tight`, `Smart`, `Loose`), and separator-delimited piece prefix matching (`f-b` -> `foo-bar`, `d-c` -> `docker-compose`).
 - 6-level coarse `Quality` classification (`Exact` < `Prefix` < `Acronym` < `WordPrefix` < `Substring` < `Scattered`) with flag-dash-transparent acronyms (`cbr` -> `cargo build --release`), capped leftover-tail tie-breaking (`min(extra, 40) / 4`), and `runs / (1 + ln(1 + age_hours))` frecency blending.
 
-## [`fol-libs/libunic`](https://github.com/fol-libs/libunic) (`libunic@v0.1.0`)
+## [`fol-libs/libunic`](https://github.com/fol-libs/libunic) (`libunic@v0.1.1`)
 - Pure-FOL Unicode 16.0.0 UTF-8 decoding, scalar boundary checks, general category properties, simple case folding, and canonical NFD decomposition powering all non-ASCII paths in `libfuzz`.

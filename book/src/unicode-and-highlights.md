@@ -1,6 +1,6 @@
 # Unicode & Highlight Spans
 
-`libfuzz` achieves full Unicode 16.0.0 correctness via `libunic@v0.1.0` while keeping pure-ASCII inputs on a zero-`libunic` fast path.
+`libfuzz` achieves full Unicode 16.0.0 correctness via `libunic@v0.1.1` while keeping pure-ASCII inputs on a zero-`libunic` fast path.
 
 ## Diacritic & Case Normalization
 

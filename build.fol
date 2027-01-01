@@ -3,7 +3,7 @@ pro[] build(): non = {
     build.require_fol({ minimum = "0.11.1" });
     build.meta({
         name = "libfuzz",
-        version = "0.1.0",
+        version = "0.1.1",
         kind = "lib",
         description = "Pure-FOL Unicode-aware Smith-Waterman fuzzy matcher, extended query engine, and 4-tier ranking library",
         license = "MIT",
@@ -13,7 +13,7 @@ pro[] build(): non = {
         alias = "libunic",
         source = "git",
         target = "git+https://github.com/fol-libs/libunic.git",
-        version = "tag:v0.1.0",
+        version = "tag:v0.1.1",
     });
     var graph = build.graph();
     var target = graph.standard_target();

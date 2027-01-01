@@ -4,7 +4,7 @@ pro[] run_classify_tests(): int = {
     var[mut] bad: int = 0;
 
     // Version and core config constructors.
-    bad = bad + expect_true("version is 0.1.0", libfuzz::VERSION == "0.1.0");
+    bad = bad + expect_true("version is 0.1.1", libfuzz::VERSION == "0.1.1");
     var cfg_def: libfuzz::FuzzConfig = libfuzz::config_default();
     bad = bad + expect_true(
         "config_default limits and flags",

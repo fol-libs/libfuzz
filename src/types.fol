@@ -1,6 +1,6 @@
 // Canonical libfuzz types, scoring constants, config constructors, and formal proofs.
 
-con[exp] VERSION: str = "0.1.0";
+con[exp] VERSION: str = "0.1.1";
 
 // Smith-Waterman scoring weights.
 con[exp] SCORE_MATCH: int = 16;
